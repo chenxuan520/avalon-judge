@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>阿瓦隆 · 服务端审判台</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="bg-orb orb-1"></div>
+  <div class="bg-orb orb-2"></div>
+
+  <div class="app-shell">
+    <header class="site-header">
+      <div class="brand">
+        <span class="brand-crest" aria-hidden="true">⚔️</span>
+        <div>
+          <h1>阿瓦隆服务端审判台</h1>
+          <p class="brand-sub">纯 HTTP 短连接 · 无鉴权即连 · 严格规则自动裁决</p>
+        </div>
+      </div>
+      <div class="header-meta">
+        <span class="pill pill-muted" id="transportBadge">HTTP REST · 无长连接</span>
+      </div>
+    </header>
+
+    <div id="toastBanner" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <!-- Home / Lobby View -->
+    <main id="homeView" class="view-section">
+      <div class="grid-two">
+        <section class="card hero-card">
+          <div class="card-header">
+            <h2>快速连接房间</h2>
+            <span class="pill pill-gold">5–10 人标准局</span>
+          </div>
+          <div class="form-group">
+            <label for="nicknameInput">你的玩家昵称</label>
+            <input
+              id="nicknameInput"
+              type="text"
+              maxlength="24"
+              placeholder="例如：亚瑟、梅林、玩家1"
+              autocomplete="off"
+            />
+          </div>
+
+          <div class="divider-label">创建新房间</div>
+          <div class="inline-row">
+            <input
+              id="customRoomIdInput"
+              type="text"
+              maxlength="24"
+              placeholder="可选：自定义房间号（留空随机生成）"
+              autocomplete="off"
+            />
+            <button id="createRoomBtn" class="btn btn-primary" type="button">创建房间</button>
+          </div>
+
+          <div class="divider-label">加入已有房间</div>
+          <div class="inline-row">
+            <input
+              id="joinRoomIdInput"
+              type="text"
+              maxlength="24"
+              placeholder="输入房间号，例如 AB3CD"
+              autocomplete="off"
+            />
+            <button id="joinRoomBtn" class="btn btn-secondary" type="button">加入房间</button>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <h2>最近活跃房间</h2>
+            <button id="refreshRoomsBtn" class="btn btn-ghost btn-sm" type="button">刷新列表</button>
+          </div>
+          <div id="roomsList" class="rooms-list">
+            <div class="empty-state">正在加载房间列表...</div>
+          </div>
+        </section>
+      </div>
+
+      <section class="card api-docs-card">
+        <details id="apiDocsDetails">
+          <summary class="docs-summary">
+            <span>HTTP API 接口说明（可直接用 curl / Python / 任意客户端直连）</span>
+            <span class="pill pill-muted">展开查看</span>
+          </summary>
+          <div class="docs-body">
+            <p class="muted-text">
+              所有接口均开启 <code>CORS *</code>，无需登录或 Token，通过请求体或查询参数中的 <code>player</code> 昵称即可操作。
+              完整 JSON 文档：<a href="/api/docs" target="_blank" rel="noopener">/api/docs</a>
+            </p>
+            <pre class="code-block"><code># 1. 创建房间
+curl -X POST https://avalon.011203.xyz/api/rooms \
+  -H "Content-Type: application/json" \
+  -d '{"host":"玩家1"}'
+
+# 2. 加入房间
+curl -X POST https://avalon.011203.xyz/api/rooms/ROOM1/join \
+  -H "Content-Type: application/json" \
+  -d '{"player":"玩家2"}'
+
+# 3. 拉取房间状态与私人视野（无需长连接，按需 GET）
+curl "https://avalon.011203.xyz/api/rooms/ROOM1/state?player=%E7%8E%A9%E5%AE%B61"
+
+# 4. 开始游戏 / 提名出队 / 投票 / 执行任务 / 刺杀
+curl -X POST https://avalon.011203.xyz/api/rooms/ROOM1/start -d '{}'
+curl -X POST https://avalon.011203.xyz/api/rooms/ROOM1/propose -d '{"player":"队长","team":["玩家1","玩家2"]}'
+curl -X POST https://avalon.011203.xyz/api/rooms/ROOM1/vote -d '{"player":"玩家2","approve":true}'
+curl -X POST https://avalon.011203.xyz/api/rooms/ROOM1/quest -d '{"player":"玩家1","success":true}'
+curl -X POST https://avalon.011203.xyz/api/rooms/ROOM1/assassinate -d '{"player":"刺客","target":"玩家1"}'</code></pre>
+          </div>
+        </details>
+      </section>
+    </main>
+
+    <!-- Room View -->
+    <main id="roomView" class="view-section hidden">
+      <!-- Top Control Bar -->
+      <section class="card room-topbar">
+        <div class="topbar-left">
+          <div class="room-code-badge">
+            <span class="label">房间</span>
+            <strong id="roomCodeText">-</strong>
+          </div>
+          <span class="pill pill-gold" id="phaseBadge">-</span>
+          <span class="pill pill-muted" id="playerCountBadge">0 人</span>
+          <button id="copyInviteBtn" class="btn btn-ghost btn-sm" type="button">复制邀请链接</button>
+        </div>
+
+        <div class="topbar-right">
+          <label class="perspective-picker">
+            <span>切换视角</span>
+            <select id="perspectiveSelect"></select>
+          </label>
+          <label class="toggle-chip" title="开启后每 3 秒发一次普通 HTTP GET 请求拉取状态（页面隐藏时暂停）">
+            <input id="autoRefreshToggle" type="checkbox" checked />
+            <span>自动刷新 (3s)</span>
+          </label>
+          <button id="manualRefreshBtn" class="btn btn-secondary btn-sm" type="button">立即刷新</button>
+          <button id="openJudgeBtn" class="btn btn-ghost btn-sm" type="button">裁判上帝视角</button>
+          <button id="backHomeBtn" class="btn btn-ghost btn-sm" type="button">退出到大厅</button>
+        </div>
+      </section>
+
+      <!-- 5-Quest & Reject Track -->
+      <section class="card track-card">
+        <div class="track-header">
+          <div>
+            <h2>任务进度与局势</h2>
+            <p class="muted-text" id="scoreSummaryText">好人 0 : 0 坏人</p>
+          </div>
+          <div class="reject-track-wrap">
+            <span class="label">连续流局</span>
+            <div id="rejectTrackDots" class="reject-dots"></div>
+            <span id="rejectTrackText" class="reject-text">0 / 5</span>
+          </div>
+        </div>
+        <div id="questTrack" class="quest-track"></div>
+      </section>
+
+      <div class="room-grid">
+        <!-- Left Column: Identity + Action Panel -->
+        <div class="room-col-main">
+          <!-- Private Identity Card -->
+          <section class="card identity-card" id="identityCard">
+            <div class="card-header">
+              <h2>我的秘密身份</h2>
+              <button id="toggleIdentityBtn" class="btn btn-secondary btn-sm" type="button">
+                点击显示我的身份
+              </button>
+            </div>
+            <div id="identityBody" class="identity-body"></div>
+          </section>
+
+          <!-- Phase Action Panel -->
+          <section class="card action-card">
+            <div class="card-header">
+              <h2 id="actionTitle">当前操作</h2>
+              <span class="muted-text" id="versionBadge">v1</span>
+            </div>
+            <div id="actionBody"></div>
+          </section>
+        </div>
+
+        <!-- Right Column: Seats + History & Log -->
+        <div class="room-col-side">
+          <section class="card">
+            <div class="card-header">
+              <h2>座位与状态</h2>
+              <span class="muted-text" id="ladyStatusText"></span>
+            </div>
+            <div id="playersList" class="players-grid"></div>
+          </section>
+
+          <section class="card">
+            <div class="card-header">
+              <h2>裁判记录与投票明细</h2>
+              <div class="tab-group" role="tablist">
+                <button class="tab-btn active" data-tab="events" type="button">审判日志</button>
+                <button class="tab-btn" data-tab="proposals" type="button">组队投票</button>
+                <button class="tab-btn" data-tab="quests" type="button">任务结果</button>
+              </div>
+            </div>
+            <div id="historyPanel" class="history-panel"></div>
+          </section>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- Judge / God-Mode Modal -->
+  <div id="judgeModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="judgeModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="judgeModalTitle">⚖️ 裁判上帝视角</h3>
+        <button id="closeJudgeBtn" class="btn btn-ghost btn-sm" type="button">关闭</button>
+      </div>
+      <div id="judgeModalWarning" class="judge-warning">
+        <p><strong>剧透警告：</strong>上帝视角将展示全场所有玩家的真实角色、夜间隐藏阵营以及每轮任务谁投了成功/失败票。仅建议线下裁判、复盘或单人调试时查看。</p>
+        <button id="confirmRevealJudgeBtn" class="btn btn-danger" type="button">确认查看上帝视角</button>
+      </div>
+      <div id="judgeModalContent" class="judge-content hidden"></div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

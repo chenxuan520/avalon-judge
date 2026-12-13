@@ -1,0 +1,197 @@
+const BASE_URL = (process.env.AVALON_BASE_URL || 'https://avalon.011203.xyz').replace(/\/+$/, '');
+
+function assert(cond, msg) {
+  if (!cond) {
+    throw new Error(`Assertion failed: ${msg}`);
+  }
+}
+
+async function req(path, options = {}) {
+  const res = await fetch(`${BASE_URL}${path}`, {
+    method: options.method || 'GET',
+    headers: {
+      ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...(options.headers || {}),
+    },
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
+  const text = await res.text();
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    json = null;
+  }
+  return { status: res.status, headers: res.headers, text, json };
+}
+
+async function main() {
+  console.log(`Running production smoke test against ${BASE_URL} ...`);
+
+  // 1. Static UI assets
+  const home = await req('/');
+  assert(home.status === 200, `GET / expected 200, got ${home.status}`);
+  assert(home.text.includes('阿瓦隆服务端审判台'), 'Home HTML missing title');
+
+  const css = await req('/style.css');
+  assert(css.status === 200, `GET /style.css expected 200, got ${css.status}`);
+
+  const js = await req('/app.js');
+  assert(js.status === 200, `GET /app.js expected 200, got ${js.status}`);
+
+  // 2. Health & Docs & 404 check
+  const health = await req('/api/health');
+  assert(health.status === 200 && health.json?.ok === true, 'Health check failed');
+  assert(health.json.noLongConnections === true, 'Expected noLongConnections=true');
+  assert(health.json.authRequired === false, 'Expected authRequired=false');
+  assert(health.headers.get('access-control-allow-origin') === '*', 'Expected CORS * header');
+
+  const docs = await req('/api/docs');
+  assert(docs.status === 200 && docs.json?.ok === true, 'Docs endpoint failed');
+
+  const missing = await req('/api/rooms/NOPE_ROOM_999/state');
+  assert(missing.status === 404 && missing.json?.code === 'ROOM_NOT_FOUND', 'Missing room should 404');
+
+  // 3. Create room & join 5 players
+  const created = await req('/api/rooms', {
+    method: 'POST',
+    body: { host: '玩家1' },
+  });
+  assert(created.status === 201 && created.json?.ok === true, `Create room failed: ${created.text}`);
+  const roomId = created.json.roomId;
+  console.log(`Created room: ${roomId}`);
+
+  for (const name of ['玩家2', '玩家3', '玩家4', '玩家5']) {
+    const joined = await req(`/api/rooms/${roomId}/join`, {
+      method: 'POST',
+      body: { player: name },
+    });
+    assert(joined.status === 200 && joined.json?.ok === true, `Join ${name} failed`);
+  }
+
+  // 4. Room registry check
+  const roomsList = await req('/api/rooms');
+  assert(roomsList.status === 200 && roomsList.json?.ok === true, 'GET /api/rooms failed');
+  assert(
+    roomsList.json.rooms.some((r) => r.roomId === roomId),
+    `Room ${roomId} not found in /api/rooms`
+  );
+
+  // 5. Start game
+  const started = await req(`/api/rooms/${roomId}/start`, {
+    method: 'POST',
+    body: { seed: 'prod-smoke-2026' },
+  });
+  assert(started.status === 200 && started.json?.ok === true, `Start game failed: ${started.text}`);
+  let state = started.json.state;
+  assert(state.phase === 'team_select', `Expected team_select, got ${state.phase}`);
+  assert(state.players.every((p) => p.role === null && p.alignment === null), 'Public state leaked roles!');
+
+  // 6. Fetch private views per player
+  const privates = new Map();
+  for (const p of state.players) {
+    const res = await req(`/api/rooms/${roomId}/state?player=${encodeURIComponent(p.name)}`);
+    assert(res.status === 200 && res.json?.ok === true, `State for ${p.name} failed`);
+    const pv = res.json.state.privateView;
+    assert(pv && pv.role && pv.alignment, `Missing privateView for ${p.name}`);
+    privates.set(p.name, pv);
+  }
+
+  const judgeRes = await req(`/api/rooms/${roomId}/judge`);
+  assert(judgeRes.status === 200 && judgeRes.json?.state?.allRoles?.length === 5, 'Judge view failed');
+
+  const goodPlayers = [...privates.values()].filter((pv) => pv.alignment === 'good').map((pv) => pv.player);
+  const merlin = [...privates.values()].find((pv) => pv.role === 'merlin').player;
+  const assassin = [...privates.values()].find((pv) => pv.role === 'assassin').player;
+  assert(goodPlayers.length === 3, 'Expected 3 good players in 5p game');
+
+  // 7. Reject proposal -> verify rejectTrack === 1 and leader rotation
+  const firstLeader = state.currentLeader;
+  const prop1 = await req(`/api/rooms/${roomId}/propose`, {
+    method: 'POST',
+    body: { player: firstLeader, team: goodPlayers.slice(0, 2) },
+  });
+  assert(prop1.status === 200 && prop1.json.state.phase === 'team_vote', 'Propose 1 failed');
+
+  for (const p of state.players) {
+    const voteRes = await req(`/api/rooms/${roomId}/vote`, {
+      method: 'POST',
+      body: { player: p.name, approve: false },
+    });
+    assert(voteRes.status === 200, `Vote reject failed for ${p.name}`);
+    state = voteRes.json.state;
+  }
+  assert(state.phase === 'team_select', 'Expected team_select after rejection');
+  assert(state.rejectTrack === 1, `Expected rejectTrack 1, got ${state.rejectTrack}`);
+  assert(state.currentLeader !== firstLeader, 'Leader did not rotate after rejection');
+
+  // 8. Complete 3 Good quests (sizes 2, 3, 2) + test Good fail rejection on Q1
+  const questSizes = [2, 3, 2];
+  for (let i = 0; i < questSizes.length; i++) {
+    const qSize = questSizes[i];
+    const team = goodPlayers.slice(0, qSize);
+    const prop = await req(`/api/rooms/${roomId}/propose`, {
+      method: 'POST',
+      body: { player: state.currentLeader, team },
+    });
+    assert(prop.status === 200, `Propose Q${i + 1} failed`);
+
+    for (const p of state.players) {
+      const v = await req(`/api/rooms/${roomId}/vote`, {
+        method: 'POST',
+        body: { player: p.name, approve: true },
+      });
+      assert(v.status === 200, `Approve Q${i + 1} failed`);
+      state = v.json.state;
+    }
+    assert(state.phase === 'quest_vote', `Expected quest_vote on Q${i + 1}`);
+
+    if (i === 0) {
+      const badAction = await req(`/api/rooms/${roomId}/quest`, {
+        method: 'POST',
+        body: { player: team[0], success: false },
+      });
+      assert(
+        badAction.status === 400 && badAction.json?.code === 'GOOD_MUST_SUCCEED',
+        `Expected 400 GOOD_MUST_SUCCEED, got ${badAction.status}`
+      );
+    }
+
+    for (const member of team) {
+      const q = await req(`/api/rooms/${roomId}/quest`, {
+        method: 'POST',
+        body: { player: member, success: true },
+      });
+      assert(q.status === 200, `Quest vote failed for ${member}`);
+      state = q.json.state;
+    }
+  }
+
+  // 9. Assassination -> Finished
+  assert(state.phase === 'assassinate', `Expected assassinate phase, got ${state.phase}`);
+  const shot = await req(`/api/rooms/${roomId}/assassinate`, {
+    method: 'POST',
+    body: { player: assassin, target: merlin },
+  });
+  assert(shot.status === 200, `Assassinate failed: ${shot.text}`);
+  state = shot.json.state;
+  assert(state.phase === 'finished', `Expected finished, got ${state.phase}`);
+  assert(state.winner === 'evil', `Expected evil winner, got ${state.winner}`);
+  assert(state.winReason === 'merlin_assassinated', `Unexpected winReason: ${state.winReason}`);
+  assert(state.players.every((p) => p.role !== null), 'Finished public state should reveal roles');
+
+  // 10. Reset room
+  const reset = await req(`/api/rooms/${roomId}/reset`, {
+    method: 'POST',
+    body: {},
+  });
+  assert(reset.status === 200 && reset.json.state.phase === 'lobby', 'Reset room failed');
+  assert(reset.json.state.playerCount === 5, 'Reset should preserve 5 players');
+
+  console.log('ALL PRODUCTION SMOKE CHECKS PASSED!');
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

@@ -1,0 +1,19 @@
+{
+  "name": "avalon-judge",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "dev": "wrangler dev --ip 127.0.0.1 --port 8787",
+    "deploy": "wrangler deploy",
+    "smoke:prod": "node scripts/smoke-production.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260401.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.2.0",
+    "wrangler": "^4.112.0"
+  }
+}

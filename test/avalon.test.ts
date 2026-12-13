@@ -1,0 +1,426 @@
+import { describe, expect, it } from 'vitest';
+import {
+  AvalonError,
+  QUEST_TEAM_SIZES,
+  buildJudgeView,
+  buildPublicView,
+  buildRolePool,
+  computePrivateView,
+  createRoomState,
+  joinPlayer,
+  leavePlayer,
+  proposeTeam,
+  requiredFails,
+  resetRoom,
+  startGame,
+  submitAssassinate,
+  submitLadyInspect,
+  submitQuestVote,
+  submitTeamVote,
+  updateConfig,
+  type RoomState,
+} from '../src/avalon';
+
+function makeStartedRoom(
+  playerCount: number,
+  config?: Parameters<typeof updateConfig>[1],
+  seed = 'test-seed-1'
+): RoomState {
+  const state = createRoomState('ROOM1');
+  for (let i = 1; i <= playerCount; i++) {
+    joinPlayer(state, `P${i}`);
+  }
+  if (config) {
+    updateConfig(state, config);
+  }
+  startGame(state, { seed });
+  return state;
+}
+
+function getLeaderName(state: RoomState): string {
+  return state.players[state.leaderIndex].name;
+}
+
+function approveCurrentProposal(state: RoomState): void {
+  for (const p of state.players) {
+    submitTeamVote(state, p.name, true);
+  }
+}
+
+function rejectCurrentProposal(state: RoomState): void {
+  const half = Math.floor(state.players.length / 2);
+  state.players.forEach((p, idx) => {
+    submitTeamVote(state, p.name, idx < half);
+  });
+}
+
+describe('Avalon rules & adjudicator', () => {
+  it('supports 5-10 players with official team sizes and custom config validation', () => {
+    for (let n = 5; n <= 10; n++) {
+      const pool = buildRolePool(n, {
+        mode: 'auto',
+        percival: true,
+        morgana: true,
+        mordred: false,
+        oberon: false,
+        ladyOfLake: false,
+      });
+      expect(pool).toHaveLength(n);
+      expect(QUEST_TEAM_SIZES[n]).toHaveLength(5);
+      expect(requiredFails(n, 4)).toBe(n >= 7 ? 2 : 1);
+    }
+
+    // 5 players only has 2 evil (assassin + 1); selecting morgana+mordred+oberon must reject
+    expect(() =>
+      buildRolePool(5, {
+        mode: 'custom',
+        percival: true,
+        morgana: true,
+        mordred: true,
+        oberon: false,
+        ladyOfLake: false,
+      })
+    ).toThrow(AvalonError);
+
+    // 6 players allows 1 extra evil + percival
+    const custom6 = buildRolePool(6, {
+      mode: 'custom',
+      percival: false,
+      morgana: false,
+      mordred: true,
+      oberon: false,
+      ladyOfLake: true,
+    });
+    expect(custom6.filter((r) => r === 'mordred')).toHaveLength(1);
+    expect(custom6.filter((r) => r === 'servant')).toHaveLength(3);
+  });
+
+  it('enforces lobby join/leave/config rules and auto-switches mode on role edit', () => {
+    const state = createRoomState('TEST1', { host: 'Alice' });
+    expect(state.host).toBe('Alice');
+    // Idempotent join in lobby
+    joinPlayer(state, 'Alice');
+    expect(state.players).toHaveLength(1);
+
+    joinPlayer(state, 'Bob');
+    leavePlayer(state, 'Alice');
+    expect(state.host).toBe('Bob');
+    expect(state.players).toHaveLength(1);
+
+    updateConfig(state, { mordred: true });
+    expect(state.config.mode).toBe('custom');
+    expect(state.config.mordred).toBe(true);
+
+    expect(() => startGame(state)).toThrow(AvalonError);
+  });
+
+  it('computes accurate night vision sorted by seat without leaking role order', () => {
+    const state = makeStartedRoom(
+      10,
+      {
+        mode: 'custom',
+        percival: true,
+        morgana: true,
+        mordred: true,
+        oberon: true,
+        ladyOfLake: false,
+      },
+      'vision-seed'
+    );
+
+    const merlin = state.players.find((p) => p.role === 'merlin')!;
+    const percival = state.players.find((p) => p.role === 'percival')!;
+    const morgana = state.players.find((p) => p.role === 'morgana')!;
+    const mordred = state.players.find((p) => p.role === 'mordred')!;
+    const oberon = state.players.find((p) => p.role === 'oberon')!;
+    const assassin = state.players.find((p) => p.role === 'assassin')!;
+    const servant = state.players.find((p) => p.role === 'servant')!;
+
+    // Merlin sees evil except Mordred, and DOES see Oberon
+    const merlinView = computePrivateView(state, merlin.name)!;
+    const merlinSeenNames = merlinView.vision.map((v) => v.name);
+    expect(merlinSeenNames).toContain(assassin.name);
+    expect(merlinSeenNames).toContain(morgana.name);
+    expect(merlinSeenNames).toContain(oberon.name);
+    expect(merlinSeenNames).not.toContain(mordred.name);
+    expect(merlinView.vision.map((v) => v.seat)).toEqual(
+      [...merlinView.vision.map((v) => v.seat)].sort((a, b) => a - b)
+    );
+
+    // Percival sees Merlin and Morgana sorted by seat, identical labels
+    const percivalView = computePrivateView(state, percival.name)!;
+    expect(percivalView.vision).toHaveLength(2);
+    expect(percivalView.vision.map((v) => v.name).sort()).toEqual(
+      [merlin.name, morgana.name].sort()
+    );
+    expect(percivalView.vision.every((v) => v.label === '梅林/莫甘娜候选')).toBe(true);
+    expect(percivalView.vision[0].seat).toBeLessThan(percivalView.vision[1].seat);
+
+    // Assassin sees Morgana and Mordred, NOT Oberon and NOT self
+    const assassinView = computePrivateView(state, assassin.name)!;
+    const assassinSeen = assassinView.vision.map((v) => v.name);
+    expect(assassinSeen).toContain(morgana.name);
+    expect(assassinSeen).toContain(mordred.name);
+    expect(assassinSeen).not.toContain(oberon.name);
+    expect(assassinSeen).not.toContain(assassin.name);
+
+    // Oberon and Servant see nothing
+    expect(computePrivateView(state, oberon.name)!.vision).toEqual([]);
+    expect(computePrivateView(state, servant.name)!.vision).toEqual([]);
+  });
+
+  it('validates team proposals strictly', () => {
+    const state = makeStartedRoom(5);
+    const leader = getLeaderName(state);
+    const nonLeader = state.players.find((p) => p.name !== leader)!.name;
+
+    expect(() => proposeTeam(state, nonLeader, ['P1', 'P2'])).toThrowError(/队长/);
+    expect(() => proposeTeam(state, leader, ['P1'])).toThrowError(/2 名玩家/);
+    expect(() => proposeTeam(state, leader, ['P1', 'P1'])).toThrowError(/重复/);
+    expect(() => proposeTeam(state, leader, ['P1', 'Unknown'])).toThrowError(/不在/);
+
+    proposeTeam(state, leader, ['P1', 'P2']);
+    expect(state.phase).toBe('team_vote');
+  });
+
+  it('adjudicates team votes: hides in-progress votes, ties reject, 5 rejections -> evil wins', () => {
+    const state = makeStartedRoom(6);
+
+    for (let reject = 1; reject <= 4; reject++) {
+      const leader = getLeaderName(state);
+      const team = state.players.slice(0, QUEST_TEAM_SIZES[6][0]).map((p) => p.name);
+      proposeTeam(state, leader, team);
+
+      // Partial vote: public view hides individual vote values
+      submitTeamVote(state, state.players[0].name, true);
+      const midPublic = buildPublicView(state, 'P1');
+      expect(midPublic.teamVoteProgress.votedCount).toBe(1);
+      expect(midPublic.proposalHistory).toHaveLength(reject - 1);
+
+      // Duplicate vote throws 409 ALREADY_VOTED
+      expect(() => submitTeamVote(state, state.players[0].name, false)).toThrowError(AvalonError);
+
+      // 3 approve vs 3 reject -> tie rejects!
+      submitTeamVote(state, state.players[1].name, true);
+      submitTeamVote(state, state.players[2].name, true);
+      submitTeamVote(state, state.players[3].name, false);
+      submitTeamVote(state, state.players[4].name, false);
+      submitTeamVote(state, state.players[5].name, false);
+
+      expect(state.phase).toBe('team_select');
+      expect(state.rejectTrack).toBe(reject);
+      expect(state.proposalHistory[reject - 1].approved).toBe(false);
+    }
+
+    // 5th consecutive rejection -> Evil wins immediately
+    const fifthLeader = getLeaderName(state);
+    proposeTeam(state, fifthLeader, ['P1', 'P2']);
+    rejectCurrentProposal(state);
+    expect(state.phase).toBe('finished');
+    expect(state.winner).toBe('evil');
+    expect(state.winReason).toBe('five_rejections');
+  });
+
+  it('enforces quest voting rules and hides individual quest votes from public view', () => {
+    const state = makeStartedRoom(5);
+    const goodPlayer = state.players.find((p) => p.alignment === 'good')!;
+    const evilPlayer = state.players.find((p) => p.alignment === 'evil')!;
+
+    proposeTeam(state, getLeaderName(state), [goodPlayer.name, evilPlayer.name]);
+    approveCurrentProposal(state);
+    expect(state.phase).toBe('quest_vote');
+
+    // Good player CANNOT play Fail (400 GOOD_MUST_SUCCEED)
+    try {
+      submitQuestVote(state, goodPlayer.name, false);
+      expect.unreachable('Good player fail should throw');
+    } catch (err) {
+      expect(err).toBeInstanceOf(AvalonError);
+      expect((err as AvalonError).status).toBe(400);
+      expect((err as AvalonError).code).toBe('GOOD_MUST_SUCCEED');
+    }
+
+    // Non-team member cannot submit quest vote
+    const outsider = state.players.find(
+      (p) => p.name !== goodPlayer.name && p.name !== evilPlayer.name
+    )!;
+    expect(() => submitQuestVote(state, outsider.name, true)).toThrow(AvalonError);
+
+    submitQuestVote(state, goodPlayer.name, true);
+    submitQuestVote(state, evilPlayer.name, false);
+
+    // Quest 1 fails (1 fail >= 1 required fail)
+    expect(state.questHistory).toHaveLength(1);
+    expect(state.questHistory[0].passed).toBe(false);
+    expect(state.questHistory[0].failCount).toBe(1);
+
+    // Public view never leaks votesByPlayer; judge view has it
+    const pub = buildPublicView(state, goodPlayer.name);
+    expect('votesByPlayer' in pub.questHistory[0]).toBe(false);
+    const judge = buildJudgeView(state);
+    expect(judge.questVotesByPlayer[1][evilPlayer.name]).toBe(false);
+  });
+
+  it('requires 2 fails on Quest 4 in 7+ player games', () => {
+    const state = makeStartedRoom(7);
+    const goodPlayers = state.players.filter((p) => p.alignment === 'good').map((p) => p.name);
+    const evilPlayers = state.players.filter((p) => p.alignment === 'evil').map((p) => p.name);
+
+    // Quest 1 (2p): pass
+    proposeTeam(state, getLeaderName(state), goodPlayers.slice(0, 2));
+    approveCurrentProposal(state);
+    goodPlayers.slice(0, 2).forEach((p) => submitQuestVote(state, p, true));
+
+    // Quest 2 (3p): fail (1 fail)
+    proposeTeam(state, getLeaderName(state), [...goodPlayers.slice(0, 2), evilPlayers[0]]);
+    approveCurrentProposal(state);
+    submitQuestVote(state, goodPlayers[0], true);
+    submitQuestVote(state, goodPlayers[1], true);
+    submitQuestVote(state, evilPlayers[0], false);
+
+    // Quest 3 (3p): fail (1 fail)
+    proposeTeam(state, getLeaderName(state), [...goodPlayers.slice(0, 2), evilPlayers[0]]);
+    approveCurrentProposal(state);
+    submitQuestVote(state, goodPlayers[0], true);
+    submitQuestVote(state, goodPlayers[1], true);
+    submitQuestVote(state, evilPlayers[0], false);
+
+    // Quest 4 (4p, requires 2 fails): 1 fail MUST PASS!
+    expect(state.questNumber).toBe(4);
+    proposeTeam(state, getLeaderName(state), [...goodPlayers.slice(0, 3), evilPlayers[0]]);
+    approveCurrentProposal(state);
+    goodPlayers.slice(0, 3).forEach((p) => submitQuestVote(state, p, true));
+    submitQuestVote(state, evilPlayers[0], false);
+
+    expect(state.questHistory[3].failCount).toBe(1);
+    expect(state.questHistory[3].requiredFails).toBe(2);
+    expect(state.questHistory[3].passed).toBe(true);
+    expect(state.phase).toBe('team_select');
+    expect(state.questNumber).toBe(5);
+  });
+
+  it('runs Lady of the Lake after Q2/Q3/Q4 and keeps inspected alignment secret until finish', () => {
+    const state = makeStartedRoom(6, { ladyOfLake: true }, 'lady-seed');
+    const goodPlayers = state.players.filter((p) => p.alignment === 'good').map((p) => p.name);
+    const evilPlayers = state.players.filter((p) => p.alignment === 'evil').map((p) => p.name);
+
+    // Quest 1 (2p) -> no lady
+    proposeTeam(state, getLeaderName(state), goodPlayers.slice(0, 2));
+    approveCurrentProposal(state);
+    goodPlayers.slice(0, 2).forEach((p) => submitQuestVote(state, p, true));
+    expect(state.phase).toBe('team_select');
+
+    // Quest 2 (3p) -> triggers lady_inspect
+    proposeTeam(state, getLeaderName(state), goodPlayers.slice(0, 3));
+    approveCurrentProposal(state);
+    goodPlayers.slice(0, 3).forEach((p) => submitQuestVote(state, p, true));
+    expect(state.phase).toBe('lady_inspect');
+
+    const holder1 = state.ladyHolder!;
+    const target1 = state.players.find((p) => p.name !== holder1)!;
+
+    // Non-holder or self-inspect rejected
+    expect(() => submitLadyInspect(state, target1.name, holder1)).toThrow(AvalonError);
+    expect(() => submitLadyInspect(state, holder1, holder1)).toThrow(AvalonError);
+
+    submitLadyInspect(state, holder1, target1.name);
+    expect(state.phase).toBe('team_select');
+    expect(state.questNumber).toBe(3);
+    expect(state.ladyHolder).toBe(target1.name);
+
+    // Inspector sees result in privateView; other players do NOT see alignment in publicView
+    expect(computePrivateView(state, holder1)!.ladyResults[0].alignment).toBe(target1.alignment);
+    const otherPlayer = state.players.find((p) => p.name !== holder1 && p.name !== target1.name)!;
+    const otherPub = buildPublicView(state, otherPlayer.name);
+    expect(otherPub.ladyInspections[0].alignment).toBeUndefined();
+
+    // Quest 3 (4p, fail so game continues to lady_inspect after Q3)
+    proposeTeam(state, getLeaderName(state), [...goodPlayers.slice(0, 3), evilPlayers[0]]);
+    approveCurrentProposal(state);
+    goodPlayers.slice(0, 3).forEach((p) => submitQuestVote(state, p, true));
+    submitQuestVote(state, evilPlayers[0], false);
+    expect(state.phase).toBe('lady_inspect');
+
+    // Cannot pass Lady back to holder1 (who already held it)
+    expect(() => submitLadyInspect(state, target1.name, holder1)).toThrowError(/曾持有/);
+  });
+
+  it('handles Assassin win on Merlin hit and Good win on miss, plus reset', () => {
+    // Case 1: Assassin hits Merlin
+    const s1 = makeStartedRoom(5, undefined, 'assassinate-hit');
+    const good1 = s1.players.filter((p) => p.alignment === 'good').map((p) => p.name);
+    const merlin1 = s1.players.find((p) => p.role === 'merlin')!;
+    const assassin1 = s1.players.find((p) => p.role === 'assassin')!;
+
+    for (const qSize of [2, 3, 2]) {
+      proposeTeam(s1, getLeaderName(s1), good1.slice(0, qSize));
+      approveCurrentProposal(s1);
+      good1.slice(0, qSize).forEach((p) => submitQuestVote(s1, p, true));
+    }
+
+    expect(s1.phase).toBe('assassinate');
+    expect(() => submitAssassinate(s1, merlin1.name, assassin1.name)).toThrowError(/刺客/);
+    submitAssassinate(s1, assassin1.name, merlin1.name);
+    expect(s1.phase).toBe('finished');
+    expect(s1.winner).toBe('evil');
+    expect(s1.winReason).toBe('merlin_assassinated');
+
+    // Public view now reveals all roles
+    const finPub = buildPublicView(s1);
+    expect(finPub.players.every((p) => p.role !== null)).toBe(true);
+
+    // Case 2: Assassin misses Merlin -> Good wins; then reset preserves players & config
+    const s2 = makeStartedRoom(5, { ladyOfLake: true }, 'assassinate-miss');
+    const good2 = s2.players.filter((p) => p.alignment === 'good').map((p) => p.name);
+    const nonMerlin2 = s2.players.find((p) => p.role === 'servant' || p.role === 'percival')!;
+    const assassin2 = s2.players.find((p) => p.role === 'assassin')!;
+
+    // Q1 (2p) -> pass
+    proposeTeam(s2, getLeaderName(s2), good2.slice(0, 2));
+    approveCurrentProposal(s2);
+    good2.slice(0, 2).forEach((p) => submitQuestVote(s2, p, true));
+
+    // Q2 (3p) -> pass -> lady_inspect
+    proposeTeam(s2, getLeaderName(s2), good2.slice(0, 3));
+    approveCurrentProposal(s2);
+    good2.slice(0, 3).forEach((p) => submitQuestVote(s2, p, true));
+    const h = s2.ladyHolder!;
+    const t = s2.players.find((p) => p.name !== h)!.name;
+    submitLadyInspect(s2, h, t);
+
+    // Q3 (2p) -> pass -> assassinate
+    proposeTeam(s2, getLeaderName(s2), good2.slice(0, 2));
+    approveCurrentProposal(s2);
+    good2.slice(0, 2).forEach((p) => submitQuestVote(s2, p, true));
+    expect(s2.phase).toBe('assassinate');
+
+    submitAssassinate(s2, assassin2.name, nonMerlin2.name);
+    expect(s2.phase).toBe('finished');
+    expect(s2.winner).toBe('good');
+    expect(s2.winReason).toBe('assassination_missed');
+
+    resetRoom(s2);
+    expect(s2.phase).toBe('lobby');
+    expect(s2.players).toHaveLength(5);
+    expect(s2.config.ladyOfLake).toBe(true);
+    expect(s2.players.every((p) => p.role === null)).toBe(true);
+  });
+
+  it('handles Evil winning via 3 failed quests', () => {
+    const state = makeStartedRoom(5, undefined, 'evil-3-fails');
+    const good = state.players.filter((p) => p.alignment === 'good').map((p) => p.name);
+    const evil = state.players.filter((p) => p.alignment === 'evil').map((p) => p.name);
+
+    for (const qSize of [2, 3, 2]) {
+      const team = [evil[0], ...good.slice(0, qSize - 1)];
+      proposeTeam(state, getLeaderName(state), team);
+      approveCurrentProposal(state);
+      submitQuestVote(state, evil[0], false);
+      good.slice(0, qSize - 1).forEach((p) => submitQuestVote(state, p, true));
+    }
+
+    expect(state.phase).toBe('finished');
+    expect(state.winner).toBe('evil');
+    expect(state.winReason).toBe('three_failed_quests');
+  });
+});
