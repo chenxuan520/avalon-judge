@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   AvalonError,
   QUEST_TEAM_SIZES,
+  ROLE_INFO,
   buildJudgeView,
   buildPublicView,
   buildRolePool,
@@ -93,6 +94,37 @@ describe('Avalon rules & adjudicator', () => {
     });
     expect(custom6.filter((r) => r === 'mordred')).toHaveLength(1);
     expect(custom6.filter((r) => r === 'servant')).toHaveLength(3);
+
+    // Every role metadata entry includes nightVision and seenBy descriptions
+    for (const meta of Object.values(ROLE_INFO)) {
+      expect(meta.nightVision.length).toBeGreaterThan(0);
+      expect(meta.seenBy.length).toBeGreaterThan(0);
+    }
+
+    // buildPublicView exposes plannedRoles accurately for auto, custom, and invalid configs
+    const room5 = createRoomState('PLAN5');
+    for (let i = 1; i <= 5; i++) joinPlayer(room5, `P${i}`);
+    const pub5 = buildPublicView(room5);
+    expect(pub5.configValidation.valid).toBe(true);
+    expect(pub5.plannedRoles).toEqual([
+      { role: 'merlin', name: '梅林', alignment: 'good', count: 1 },
+      { role: 'percival', name: '派西维尔', alignment: 'good', count: 1 },
+      { role: 'servant', name: '亚瑟的忠臣', alignment: 'good', count: 1 },
+      { role: 'assassin', name: '刺客', alignment: 'evil', count: 1 },
+      { role: 'morgana', name: '莫甘娜', alignment: 'evil', count: 1 },
+    ]);
+
+    const room10 = createRoomState('PLAN10');
+    for (let i = 1; i <= 10; i++) joinPlayer(room10, `P${i}`);
+    const pub10 = buildPublicView(room10);
+    expect(pub10.plannedRoles.reduce((sum, item) => sum + item.count, 0)).toBe(10);
+    expect(pub10.plannedRoles.find((r) => r.role === 'mordred')?.count).toBe(1);
+    expect(pub10.plannedRoles.find((r) => r.role === 'oberon')?.count).toBe(1);
+
+    updateConfig(room5, { mode: 'custom', morgana: true, mordred: true });
+    const invalidPub5 = buildPublicView(room5);
+    expect(invalidPub5.configValidation.valid).toBe(false);
+    expect(invalidPub5.plannedRoles).toEqual([]);
   });
 
   it('enforces lobby join/leave/config rules and auto-switches mode on role edit', () => {

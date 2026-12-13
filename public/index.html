@@ -20,6 +20,7 @@
         </div>
       </div>
       <div class="header-meta">
+        <button id="openRulesBtn" class="btn btn-secondary btn-sm" type="button">📖 角色与规则说明</button>
         <span class="pill pill-muted" id="transportBadge">HTTP REST · 无长连接</span>
       </div>
     </header>
@@ -81,6 +82,36 @@
         </section>
       </div>
 
+      <section class="card">
+        <div class="card-header">
+          <h2>角色分配与规则速览</h2>
+          <button id="openRulesFromHomeBtn" class="btn btn-secondary btn-sm" type="button">
+            查看完整角色图鉴与流程
+          </button>
+        </div>
+        <div class="quick-rules-grid">
+          <div class="quick-rule-box">
+            <strong>默认经典配比（5–10 人）</strong>
+            <p class="muted-text">
+              5人(3好2坏)：梅林、派西维尔、忠臣 ｜ 莫甘娜、刺客<br />
+              6人(4好2坏)：梅林、派西维尔、忠臣×2 ｜ 莫甘娜、刺客<br />
+              7人(4好3坏)：梅林、派西维尔、忠臣×2 ｜ 莫甘娜、刺客、奥伯伦<br />
+              8人(5好3坏)：梅林、派西维尔、忠臣×3 ｜ 莫甘娜、刺客、爪牙<br />
+              9人(6好3坏)：梅林、派西维尔、忠臣×4 ｜ 莫甘娜、刺客、莫德雷德<br />
+              10人(6好4坏)：梅林、派西维尔、忠臣×4 ｜ 莫甘娜、刺客、莫德雷德、奥伯伦
+            </p>
+          </div>
+          <div class="quick-rule-box">
+            <strong>开局发牌与审判核心</strong>
+            <p class="muted-text">
+              • 支持切换「自定义特殊角色」，必含梅林与刺客，其余空位自动由忠臣与爪牙补齐。<br />
+              • 开局使用加密随机洗牌分配角色并随机首任队长；若开启湖中女神，初始持有者为首任队长右侧玩家。<br />
+              • 好人阵营强制只能投任务成功；7人及以上第4轮需 2 张失败才判定任务失败；连续 5 次流局坏人直接获胜。
+            </p>
+          </div>
+        </div>
+      </section>
+
       <section class="card api-docs-card">
         <details id="apiDocsDetails">
           <summary class="docs-summary">
@@ -141,6 +172,7 @@ curl -X POST https://avalon.011203.xyz/api/rooms/ROOM1/assassinate -d '{"player"
           </label>
           <button id="manualRefreshBtn" class="btn btn-secondary btn-sm" type="button">立即刷新</button>
           <button id="openJudgeBtn" class="btn btn-ghost btn-sm" type="button">裁判上帝视角</button>
+          <button id="deleteCurrentRoomBtn" class="btn btn-danger btn-sm" type="button">删除房间</button>
           <button id="backHomeBtn" class="btn btn-ghost btn-sm" type="button">退出到大厅</button>
         </div>
       </section>
@@ -151,6 +183,7 @@ curl -X POST https://avalon.011203.xyz/api/rooms/ROOM1/assassinate -d '{"player"
           <div>
             <h2>任务进度与局势</h2>
             <p class="muted-text" id="scoreSummaryText">好人 0 : 0 坏人</p>
+            <p class="muted-text planned-roles-inline hidden" id="inGameRolesText"></p>
           </div>
           <div class="reject-track-wrap">
             <span class="label">连续流局</span>
@@ -209,6 +242,212 @@ curl -X POST https://avalon.011203.xyz/api/rooms/ROOM1/assassinate -d '{"player"
         </div>
       </div>
     </main>
+  </div>
+
+  <!-- Rules & Role Guide Modal -->
+  <div id="rulesModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="rulesModalTitle">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <h3 id="rulesModalTitle">📖 阿瓦隆角色分配与游戏规则说明</h3>
+        <button id="closeRulesBtn" class="btn btn-ghost btn-sm" type="button">关闭</button>
+      </div>
+
+      <div class="tab-group rules-tabs" role="tablist">
+        <button class="tab-btn rules-tab-btn active" data-rules-tab="roles" type="button">角色图鉴与视野</button>
+        <button class="tab-btn rules-tab-btn" data-rules-tab="allocation" type="button">人数与角色分配</button>
+        <button class="tab-btn rules-tab-btn" data-rules-tab="flow" type="button">对局流程与胜负判定</button>
+      </div>
+
+      <div id="rulesTabRoles" class="rules-tab-panel">
+        <h4 class="rules-section-title good-title">好人阵营（亚瑟方 · 仅可投任务成功）</h4>
+        <div class="rules-grid">
+          <div class="role-guide-card good">
+            <div class="role-guide-head">
+              <strong>梅林（Merlin）</strong>
+              <span class="pill pill-good">核心神职</span>
+            </div>
+            <p>你知道除莫德雷德之外的所有坏人身份，需要隐晦引导好人组队完成任务，同时隐藏自己避免最终被刺杀。</p>
+            <div class="role-guide-meta">
+              <span><strong>夜间可见：</strong>刺客、莫甘娜、奥伯伦、爪牙（看不到莫德雷德）</span>
+              <span><strong>会被谁看到：</strong>派西维尔（与莫甘娜一同作为候选出现）</span>
+            </div>
+          </div>
+
+          <div class="role-guide-card good">
+            <div class="role-guide-head">
+              <strong>派西维尔（Percival）</strong>
+              <span class="pill pill-good">神职</span>
+            </div>
+            <p>你能同时看到梅林和莫甘娜，但系统会按座位顺序统一标注为候选，需要通过发言辨别并保护真梅林。</p>
+            <div class="role-guide-meta">
+              <span><strong>夜间可见：</strong>梅林与莫甘娜（不区分真假）</span>
+              <span><strong>会被谁看到：</strong>无玩家可在夜间看到你</span>
+            </div>
+          </div>
+
+          <div class="role-guide-card good">
+            <div class="role-guide-head">
+              <strong>亚瑟的忠臣（Servant）</strong>
+              <span class="pill pill-good">平民</span>
+            </div>
+            <p>无特殊夜间视野，通过观察投票记录、发言逻辑与任务结果寻找同伴，确保任务成功。</p>
+            <div class="role-guide-meta">
+              <span><strong>夜间可见：</strong>无夜间视野</span>
+              <span><strong>会被谁看到：</strong>无玩家可在夜间看到你</span>
+            </div>
+          </div>
+        </div>
+
+        <h4 class="rules-section-title evil-title">坏人阵营（莫德雷德方 · 可投任务成功或失败）</h4>
+        <div class="rules-grid">
+          <div class="role-guide-card evil">
+            <div class="role-guide-head">
+              <strong>刺客（Assassin）</strong>
+              <span class="pill pill-evil">核心坏人</span>
+            </div>
+            <p>当好人率先完成 3 次任务时，你拥有一次刺杀机会；只要刺中真梅林，坏人阵营直接逆转获胜。</p>
+            <div class="role-guide-meta">
+              <span><strong>夜间可见：</strong>莫甘娜、莫德雷德、爪牙（看不到奥伯伦）</span>
+              <span><strong>会被谁看到：</strong>梅林、除奥伯伦外的坏人队友</span>
+            </div>
+          </div>
+
+          <div class="role-guide-card evil">
+            <div class="role-guide-head">
+              <strong>莫甘娜（Morgana）</strong>
+              <span class="pill pill-evil">特殊坏人</span>
+            </div>
+            <p>在派西维尔的视野中你会与梅林一同出现，可以伪装成真梅林误导派西维尔和好人阵营。</p>
+            <div class="role-guide-meta">
+              <span><strong>夜间可见：</strong>刺客、莫德雷德、爪牙（看不到奥伯伦）</span>
+              <span><strong>会被谁看到：</strong>梅林、派西维尔（伪装候选）、坏人队友</span>
+            </div>
+          </div>
+
+          <div class="role-guide-card evil">
+            <div class="role-guide-head">
+              <strong>莫德雷德（Mordred）</strong>
+              <span class="pill pill-evil">隐身坏人</span>
+            </div>
+            <p>梅林在夜间看不到你！你可以深度潜伏骗取梅林或好人信任，在关键任务投出失败票。</p>
+            <div class="role-guide-meta">
+              <span><strong>夜间可见：</strong>刺客、莫甘娜、爪牙（看不到奥伯伦）</span>
+              <span><strong>会被谁看到：</strong>除奥伯伦外的坏人队友（梅林不可见）</span>
+            </div>
+          </div>
+
+          <div class="role-guide-card evil">
+            <div class="role-guide-head">
+              <strong>奥伯伦（Oberon）</strong>
+              <span class="pill pill-evil">孤立坏人</span>
+            </div>
+            <p>不参与坏人互认：你看不到坏人队友，坏人队友也看不到你，但梅林仍然能看到你是坏人。</p>
+            <div class="role-guide-meta">
+              <span><strong>夜间可见：</strong>无夜间视野</span>
+              <span><strong>会被谁看到：</strong>仅梅林可见（坏人队友不可见）</span>
+            </div>
+          </div>
+
+          <div class="role-guide-card evil">
+            <div class="role-guide-head">
+              <strong>莫德雷德的爪牙（Minion）</strong>
+              <span class="pill pill-evil">普通坏人</span>
+            </div>
+            <p>普通坏人角色，夜间与除奥伯伦外的坏人队友互认，协同破坏任务或掩护刺客找出梅林。</p>
+            <div class="role-guide-meta">
+              <span><strong>夜间可见：</strong>刺客、莫甘娜、莫德雷德及其他爪牙（看不到奥伯伦）</span>
+              <span><strong>会被谁看到：</strong>梅林、除奥伯伦外的坏人队友</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="rulesTabAllocation" class="rules-tab-panel hidden">
+        <div class="log-item" style="margin-bottom:12px">
+          <strong>当前服务端角色分配规则：</strong>
+          <ul class="rules-list">
+            <li><strong>默认经典配置</strong>：根据开局人数（5–10 人）自动匹配下方标准板子，无需手动凑人数。</li>
+            <li><strong>自定义特殊角色</strong>：必含「梅林」与「刺客」，勾选派西维尔/莫甘娜/莫德雷德/奥伯伦后，剩余好人位自动补「亚瑟的忠臣」，剩余坏人位自动补「莫德雷德的爪牙」（超出阵营上限时阻止开局并提示）。</li>
+            <li><strong>随机分配方式</strong>：开局使用 <code>crypto.getRandomValues</code> 加密随机数对角色池洗牌后分配给各座位，并随机指定 1 名玩家为首任队长；若启用「湖中女神」，初始持有者自动为首任队长右侧玩家（即上家座位）。</li>
+          </ul>
+        </div>
+        <div class="rules-table-wrap">
+          <table class="reveal-table rules-table">
+            <thead>
+              <tr>
+                <th>人数</th>
+                <th>好人 : 坏人</th>
+                <th>默认经典板子角色</th>
+                <th>1–5 轮出队人数</th>
+                <th>第 4 轮失败条件</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>5 人</strong></td>
+                <td>3 : 2</td>
+                <td>梅林、派西维尔、忠臣 ｜ 莫甘娜、刺客</td>
+                <td>2 - 3 - 2 - 3 - 3</td>
+                <td>1 败失败</td>
+              </tr>
+              <tr>
+                <td><strong>6 人</strong></td>
+                <td>4 : 2</td>
+                <td>梅林、派西维尔、忠臣×2 ｜ 莫甘娜、刺客</td>
+                <td>2 - 3 - 4 - 3 - 4</td>
+                <td>1 败失败</td>
+              </tr>
+              <tr>
+                <td><strong>7 人</strong></td>
+                <td>4 : 3</td>
+                <td>梅林、派西维尔、忠臣×2 ｜ 莫甘娜、刺客、奥伯伦</td>
+                <td>2 - 3 - 3 - 4 - 4</td>
+                <td><strong style="color:var(--gold)">需 2 败失败</strong></td>
+              </tr>
+              <tr>
+                <td><strong>8 人</strong></td>
+                <td>5 : 3</td>
+                <td>梅林、派西维尔、忠臣×3 ｜ 莫甘娜、刺客、爪牙</td>
+                <td>3 - 4 - 4 - 5 - 5</td>
+                <td><strong style="color:var(--gold)">需 2 败失败</strong></td>
+              </tr>
+              <tr>
+                <td><strong>9 人</strong></td>
+                <td>6 : 3</td>
+                <td>梅林、派西维尔、忠臣×4 ｜ 莫甘娜、刺客、莫德雷德</td>
+                <td>3 - 4 - 4 - 5 - 5</td>
+                <td><strong style="color:var(--gold)">需 2 败失败</strong></td>
+              </tr>
+              <tr>
+                <td><strong>10 人</strong></td>
+                <td>6 : 4</td>
+                <td>梅林、派西维尔、忠臣×4 ｜ 莫甘娜、刺客、莫德雷德、奥伯伦</td>
+                <td>3 - 4 - 4 - 5 - 5</td>
+                <td><strong style="color:var(--gold)">需 2 败失败</strong></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="rulesTabFlow" class="rules-tab-panel hidden">
+        <ol class="rules-flow-list">
+          <li><strong>入座与确认板子（等待阶段）</strong>：5–10 名玩家输入昵称入座，配置经典或自定义板子及是否启用「湖中女神」，房主或任意玩家点击开局。</li>
+          <li><strong>查看秘密身份与夜间视野</strong>：发牌后点击「点击显示我的身份」查看自己角色与夜间信息（所有人视角互不泄露，列表均按座位号升序排序以防顺序泄密）。</li>
+          <li><strong>队长选人发车（team_select）</strong>：当前队长按本轮规定人数选择出队玩家并提交提名。</li>
+          <li><strong>全员公投（team_vote）</strong>：所有玩家秘密投票「赞成」或「反对」。全员投完后统一公开票型：<strong>严格过半数赞成</strong>才发车（平票算否决）。若未通过，流局计数 +1 并由下一位玩家担任队长；<strong>同一轮连续 5 次流局，坏人阵营直接获胜</strong>。</li>
+          <li><strong>秘密执行任务（quest_vote）</strong>：出队玩家提交「任务成功」或「任务失败」。<strong>服务端强制好人阵营只能投成功</strong>；全员提交后只公开成功/失败总票数，不公开个人出票。除 7 人及以上第 4 轮需 2 张失败才判定任务失败外，其余轮次出现 1 张失败即判定任务失败。</li>
+          <li><strong>湖中女神验人（lady_inspect，若开启）</strong>：在第 2、3、4 轮任务结束后（若游戏未结束），当前女神持有者可指定 1 名未持有过女神的玩家查验其阵营（好人/坏人），结果仅查验者可见，随后女神移交被查验者。</li>
+          <li><strong>刺客刺杀与终局判定（assassinate / finished）</strong>：
+            <ul>
+              <li>坏人率先破坏 3 次任务，或连续 5 次组队流局 → <strong>坏人阵营获胜</strong>。</li>
+              <li>好人率先完成 3 次任务 → 进入<strong>刺客刺杀阶段</strong>，刺客指定 1 名玩家刺杀：刺中梅林则<strong>坏人逆转获胜</strong>，未刺中则<strong>好人获胜</strong>（若配置无刺客则好人直接获胜）。</li>
+              <li>终局后自动公开全场所有角色，并可点击「再来一局」保留玩家与配置重新开局。</li>
+            </ul>
+          </li>
+        </ol>
+      </div>
+    </div>
   </div>
 
   <!-- Judge / God-Mode Modal -->

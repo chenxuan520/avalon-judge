@@ -32,6 +32,7 @@ async function main() {
   const home = await req('/');
   assert(home.status === 200, `GET / expected 200, got ${home.status}`);
   assert(home.text.includes('阿瓦隆服务端审判台'), 'Home HTML missing title');
+  assert(home.text.includes('rulesModal'), 'Home HTML missing rulesModal');
 
   const css = await req('/style.css');
   assert(css.status === 200, `GET /style.css expected 200, got ${css.status}`);
@@ -48,6 +49,8 @@ async function main() {
 
   const docs = await req('/api/docs');
   assert(docs.status === 200 && docs.json?.ok === true, 'Docs endpoint failed');
+  assert(docs.json.rulesSummary?.roles?.length === 8, 'Docs missing 8 roles metadata');
+  assert(docs.json.rulesSummary?.autoRolePresets?.['5']?.goodCount === 3, 'Docs missing autoRolePresets');
 
   const missing = await req('/api/rooms/NOPE_ROOM_999/state');
   assert(missing.status === 404 && missing.json?.code === 'ROOM_NOT_FOUND', 'Missing room should 404');
@@ -187,6 +190,22 @@ async function main() {
   });
   assert(reset.status === 200 && reset.json.state.phase === 'lobby', 'Reset room failed');
   assert(reset.json.state.playerCount === 5, 'Reset should preserve 5 players');
+  assert(reset.json.state.plannedRoles?.length === 5, 'Expected plannedRoles on 5p lobby');
+
+  // 11. Delete room & verify cleanup
+  const deleted = await req(`/api/rooms/${roomId}`, {
+    method: 'DELETE',
+  });
+  assert(deleted.status === 200 && deleted.json?.deleted === true, `Delete room failed: ${deleted.text}`);
+
+  const afterState = await req(`/api/rooms/${roomId}/state`);
+  assert(afterState.status === 404 && afterState.json?.code === 'ROOM_NOT_FOUND', 'Deleted room should 404');
+
+  const afterRooms = await req('/api/rooms');
+  assert(
+    !afterRooms.json.rooms.some((r) => r.roomId === roomId),
+    `Deleted room ${roomId} should not remain in /api/rooms`
+  );
 
   console.log('ALL PRODUCTION SMOKE CHECKS PASSED!');
 }

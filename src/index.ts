@@ -1,20 +1,26 @@
 import { DurableObject } from 'cloudflare:workers';
 import {
   AvalonError,
+  EVIL_COUNTS,
+  PHASE_LABELS,
+  QUEST_TEAM_SIZES,
+  ROLE_INFO,
   buildJudgeView,
   buildPublicView,
   createRoomState,
+  defaultAutoRoles,
   joinPlayer,
   leavePlayer,
   proposeTeam,
+  requiredFails,
   resetRoom,
   startGame,
   submitAssassinate,
   submitLadyInspect,
   submitQuestVote,
   submitTeamVote,
+  summarizeRolePool,
   updateConfig,
-  PHASE_LABELS,
   type GameConfig,
   type RoomState,
 } from './avalon';
@@ -45,7 +51,7 @@ const MAX_REGISTRY_ROOMS = 200;
 
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type',
   'Access-Control-Max-Age': '86400',
   'Cache-Control': 'no-store',
@@ -254,19 +260,43 @@ function buildDocsPayload(origin: string) {
         desc: '好人 3 胜后，刺客选择一名玩家刺杀梅林',
       },
       { method: 'POST', path: '/api/rooms/:roomId/reset', desc: '重置房间至等待阶段（保留玩家与配置）' },
+      {
+        method: 'DELETE',
+        path: '/api/rooms/:roomId',
+        desc: '彻底删除房间及其状态（同时支持 POST /api/rooms/:roomId/delete）',
+      },
     ],
     rulesSummary: {
       playerRange: '5-10 人',
-      teamSizes: {
-        5: [2, 3, 2, 3, 3],
-        6: [2, 3, 4, 3, 4],
-        7: [2, 3, 3, 4, 4],
-        8: [3, 4, 4, 5, 5],
-        9: [3, 4, 4, 5, 5],
-        10: [3, 4, 4, 5, 5],
-      },
+      teamSizes: QUEST_TEAM_SIZES,
       quest4Requires2FailsFromPlayers: 7,
       maxConsecutiveRejections: 5,
+      autoRolePresets: Object.fromEntries(
+        [5, 6, 7, 8, 9, 10].map((n) => {
+          const evilCount = EVIL_COUNTS[n];
+          return [
+            String(n),
+            {
+              goodCount: n - evilCount,
+              evilCount,
+              teamSizes: QUEST_TEAM_SIZES[n],
+              quest4RequiredFails: requiredFails(n, 4),
+              roles: summarizeRolePool(defaultAutoRoles(n)),
+            },
+          ];
+        })
+      ),
+      customModeRule:
+        '自定义模式必含「梅林」与「刺客」，可按好人/坏人人数上限增减派西维尔、莫甘娜、莫德雷德、奥伯伦，其余空位自动由「亚瑟的忠臣」与「莫德雷德的爪牙」补齐。',
+      roles: Object.values(ROLE_INFO),
+      flowSummary: [
+        '1. 入座与配牌：5-10 人入座后开局，使用加密随机数洗牌发角色并随机首任队长（若启用湖中女神，初始持有者为首任队长右侧玩家，即座位号 -1）。',
+        '2. 夜间视野：梅林见除莫德雷德外全部坏人；派西维尔见梅林与莫甘娜候选；坏人除奥伯伦外互认；忠臣与奥伯伦无视野。',
+        '3. 队长组队（team_select）与全员公投（team_vote）：严格过半赞成方可通过发车（平票算否决）；同一轮连续 5 次流局坏人直接获胜。',
+        '4. 秘密执行任务（quest_vote）：好人只能投任务成功；7 人及以上第 4 轮需 2 张失败才判定任务失败，其余轮次 1 失败即失败。',
+        '5. 湖中女神（lady_inspect，若开启）：第 2/3/4 轮任务结束后，持有者可查验一名未曾持有过女神的玩家阵营并将女神移交给他。',
+        '6. 刺客刺杀（assassinate）：好人率先完成 3 次任务后，刺客选择一名玩家刺杀；刺中梅林则坏人逆转获胜，否则好人获胜。',
+      ],
     },
   };
 }
@@ -409,6 +439,30 @@ export class AvalonRoom extends DurableObject<Env> {
         return jsonResponse({
           ok: true,
           state: buildJudgeView(state),
+        });
+      }
+
+      if ((request.method === 'DELETE' || request.method === 'POST') && path === '/delete') {
+        const existing = await this.getState();
+        const targetRoomId = existing?.roomId ?? url.searchParams.get('roomId') ?? null;
+        this.stateCache = undefined;
+        this.loaded = true;
+        await this.ctx.storage.deleteAll();
+        if (targetRoomId) {
+          const registry = this.env.ROOM_REGISTRY.getByName('global');
+          await registry.fetch('http://registry/remove', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ roomId: targetRoomId }),
+          });
+        }
+        if (!existing) {
+          throw new AvalonError(404, 'ROOM_NOT_FOUND', '房间不存在或已被删除');
+        }
+        return jsonResponse({
+          ok: true,
+          deleted: true,
+          roomId: existing.roomId,
         });
       }
 
@@ -569,7 +623,16 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
       throw new AvalonError(503, 'ROOM_ALLOCATION_FAILED', '生成随机房间号失败，请重试');
     }
 
-    const roomMatch = /^\/api\/rooms\/([^/]+)\/(state|judge|join|leave|config|start|propose|vote|quest|lady|assassinate|reset)$/.exec(
+    const deleteRoomMatch = /^\/api\/rooms\/([^/]+)$/.exec(path);
+    if (request.method === 'DELETE' && deleteRoomMatch) {
+      const roomId = normalizeRoomId(decodeURIComponent(deleteRoomMatch[1]));
+      const stub = env.AVALON_ROOMS.getByName(roomId);
+      return await stub.fetch(`http://room/delete?roomId=${encodeURIComponent(roomId)}`, {
+        method: 'DELETE',
+      });
+    }
+
+    const roomMatch = /^\/api\/rooms\/([^/]+)\/(state|judge|join|leave|config|start|propose|vote|quest|lady|assassinate|reset|delete)$/.exec(
       path
     );
     if (roomMatch) {
@@ -578,6 +641,9 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
       const stub = env.AVALON_ROOMS.getByName(roomId);
       const forwardUrl = new URL(`http://room/${action}`);
       forwardUrl.search = url.search;
+      if (action === 'delete') {
+        forwardUrl.searchParams.set('roomId', roomId);
+      }
       return await stub.fetch(forwardUrl.toString(), {
         method: request.method,
         headers: request.headers,

@@ -120,6 +120,15 @@ export interface RoleMetadata {
   alignment: Alignment;
   alignmentName: string;
   description: string;
+  nightVision: string;
+  seenBy: string;
+}
+
+export interface PlannedRoleItem {
+  role: Role;
+  name: string;
+  alignment: Alignment;
+  count: number;
 }
 
 export interface VisionTarget {
@@ -177,6 +186,7 @@ export interface PublicView {
     valid: boolean;
     error: string | null;
   };
+  plannedRoles: PlannedRoleItem[];
   playerCount: number;
   players: PublicPlayer[];
   questNumber: number;
@@ -265,6 +275,8 @@ export const ROLE_INFO: Record<Role, RoleMetadata> = {
     alignment: 'good',
     alignmentName: '好人阵营',
     description: '你知道除莫德雷德之外的所有坏人身份，但必须隐藏自己，避免在好人胜利后被刺客刺杀。',
+    nightVision: '可见刺客、莫甘娜、奥伯伦、爪牙（看不到莫德雷德）',
+    seenBy: '派西维尔（与莫甘娜一同作为候选出现）',
   },
   percival: {
     role: 'percival',
@@ -272,6 +284,8 @@ export const ROLE_INFO: Record<Role, RoleMetadata> = {
     alignment: 'good',
     alignmentName: '好人阵营',
     description: '你能看到梅林与莫甘娜，但无法分辨谁是真正的梅林，需要通过发言判断并保护真梅林。',
+    nightVision: '可见梅林与莫甘娜（按座位排序展示，不区分真假）',
+    seenBy: '无玩家可在夜间看到你',
   },
   servant: {
     role: 'servant',
@@ -279,6 +293,8 @@ export const ROLE_INFO: Record<Role, RoleMetadata> = {
     alignment: 'good',
     alignmentName: '好人阵营',
     description: '没有特殊夜间视野，通过投票与发言寻找同伴、推动正义任务成功。',
+    nightVision: '无夜间视野',
+    seenBy: '无玩家可在夜间看到你',
   },
   assassin: {
     role: 'assassin',
@@ -286,6 +302,8 @@ export const ROLE_INFO: Record<Role, RoleMetadata> = {
     alignment: 'evil',
     alignmentName: '坏人阵营',
     description: '坏人核心角色。当好人率先完成三次任务时，你有一次刺杀梅林翻盘的机会。',
+    nightVision: '可见莫甘娜、莫德雷德、爪牙等坏人队友（看不到奥伯伦）',
+    seenBy: '梅林及其他除奥伯伦外的坏人队友',
   },
   morgana: {
     role: 'morgana',
@@ -293,6 +311,8 @@ export const ROLE_INFO: Record<Role, RoleMetadata> = {
     alignment: 'evil',
     alignmentName: '坏人阵营',
     description: '在派西维尔的视野中你会与梅林一同出现，借此伪装梅林误导派西维尔。',
+    nightVision: '可见刺客、莫德雷德、爪牙等坏人队友（看不到奥伯伦）',
+    seenBy: '梅林、派西维尔（伪装候选）、除奥伯伦外的坏人队友',
   },
   mordred: {
     role: 'mordred',
@@ -300,6 +320,8 @@ export const ROLE_INFO: Record<Role, RoleMetadata> = {
     alignment: 'evil',
     alignmentName: '坏人阵营',
     description: '梅林无法在夜间看到你的身份，你可以潜伏在好人阵营中制造混乱。',
+    nightVision: '可见刺客、莫甘娜、爪牙等坏人队友（看不到奥伯伦）',
+    seenBy: '除奥伯伦外的坏人队友（梅林看不到你）',
   },
   oberon: {
     role: 'oberon',
@@ -307,6 +329,8 @@ export const ROLE_INFO: Record<Role, RoleMetadata> = {
     alignment: 'evil',
     alignmentName: '坏人阵营',
     description: '你看不到坏人队友，其他坏人也看不到你，但梅林仍能看到你。',
+    nightVision: '无夜间视野（不知道坏人队友是谁）',
+    seenBy: '仅梅林可见（坏人队友也看不到你）',
   },
   minion: {
     role: 'minion',
@@ -314,6 +338,8 @@ export const ROLE_INFO: Record<Role, RoleMetadata> = {
     alignment: 'evil',
     alignmentName: '坏人阵营',
     description: '普通坏人角色，夜间与除奥伯伦外的坏人队友互认身份。',
+    nightVision: '可见刺客、莫甘娜、莫德雷德及其他爪牙（看不到奥伯伦）',
+    seenBy: '梅林及其他除奥伯伦外的坏人队友',
   },
 };
 
@@ -430,6 +456,38 @@ export function buildRolePool(playerCount: number, config: GameConfig): Role[] {
   while (evilRoles.length < evilCount) evilRoles.push('minion');
 
   return [...goodRoles, ...evilRoles];
+}
+
+const CANONICAL_ROLE_ORDER: readonly Role[] = [
+  'merlin',
+  'percival',
+  'servant',
+  'assassin',
+  'morgana',
+  'mordred',
+  'oberon',
+  'minion',
+];
+
+export function summarizeRolePool(roles: Role[]): PlannedRoleItem[] {
+  const counts = new Map<Role, number>();
+  for (const role of roles) {
+    counts.set(role, (counts.get(role) ?? 0) + 1);
+  }
+  const summary: PlannedRoleItem[] = [];
+  for (const role of CANONICAL_ROLE_ORDER) {
+    const count = counts.get(role) ?? 0;
+    if (count > 0) {
+      const meta = ROLE_INFO[role];
+      summary.push({
+        role,
+        name: meta.name,
+        alignment: meta.alignment,
+        count,
+      });
+    }
+  }
+  return summary;
 }
 
 function createRng(seed?: string): () => number {
@@ -1154,9 +1212,11 @@ export function buildPublicView(state: RoomState, viewerName?: string): PublicVi
 
   let configValid = true;
   let configError: string | null = null;
+  let plannedRoles: PlannedRoleItem[] = [];
   if (n >= 5 && n <= 10) {
     try {
-      buildRolePool(n, state.config);
+      const pool = buildRolePool(n, state.config);
+      plannedRoles = summarizeRolePool(pool);
     } catch (err) {
       configValid = false;
       configError = err instanceof Error ? err.message : '配置无效';
@@ -1260,6 +1320,7 @@ export function buildPublicView(state: RoomState, viewerName?: string): PublicVi
       valid: configValid,
       error: configError,
     },
+    plannedRoles,
     playerCount: n,
     players: publicPlayers,
     questNumber: state.questNumber,

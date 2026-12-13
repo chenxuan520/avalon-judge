@@ -921,3 +921,147 @@ select:focus {
     align-items: stretch;
   }
 }
+
+/* Header & Quick Rules */
+.header-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.room-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.quick-rules-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.quick-rule-box {
+  padding: 12px;
+  border-radius: 10px;
+  background: #0d1424;
+  border: 1px solid var(--border-soft);
+}
+
+.quick-rule-box strong {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--gold);
+  font-size: 0.92rem;
+}
+
+.planned-roles-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.planned-roles-inline {
+  margin-top: 4px;
+  color: #cbd5e1;
+}
+
+/* Rules Modal */
+.modal-card-wide {
+  width: min(920px, 100%);
+}
+
+.rules-tabs {
+  margin-bottom: 14px;
+  flex-wrap: wrap;
+}
+
+.rules-section-title {
+  margin: 14px 0 8px;
+  font-size: 0.95rem;
+}
+
+.rules-section-title.good-title {
+  color: var(--good);
+}
+
+.rules-section-title.evil-title {
+  color: var(--evil);
+}
+
+.rules-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.role-guide-card {
+  padding: 12px;
+  border-radius: 10px;
+  background: #0d1424;
+  border: 1px solid var(--border-soft);
+}
+
+.role-guide-card.good {
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+.role-guide-card.evil {
+  border-color: rgba(248, 113, 113, 0.35);
+}
+
+.role-guide-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.role-guide-card p {
+  margin: 0 0 8px;
+  font-size: 0.86rem;
+  color: #cbd5e1;
+}
+
+.role-guide-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+.rules-table-wrap {
+  overflow-x: auto;
+}
+
+.rules-table {
+  min-width: 620px;
+}
+
+.rules-list,
+.rules-flow-list {
+  margin: 8px 0 0;
+  padding-left: 20px;
+  font-size: 0.9rem;
+  color: #cbd5e1;
+}
+
+.rules-list li,
+.rules-flow-list li {
+  margin-bottom: 8px;
+}
+
+@media (max-width: 720px) {
+  .quick-rules-grid,
+  .rules-grid {
+    grid-template-columns: 1fr;
+  }
+}

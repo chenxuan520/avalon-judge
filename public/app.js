@@ -37,9 +37,11 @@ const el = {
   autoRefreshToggle: document.getElementById('autoRefreshToggle'),
   manualRefreshBtn: document.getElementById('manualRefreshBtn'),
   openJudgeBtn: document.getElementById('openJudgeBtn'),
+  deleteCurrentRoomBtn: document.getElementById('deleteCurrentRoomBtn'),
   backHomeBtn: document.getElementById('backHomeBtn'),
 
   scoreSummaryText: document.getElementById('scoreSummaryText'),
+  inGameRolesText: document.getElementById('inGameRolesText'),
   rejectTrackDots: document.getElementById('rejectTrackDots'),
   rejectTrackText: document.getElementById('rejectTrackText'),
   questTrack: document.getElementById('questTrack'),
@@ -59,6 +61,11 @@ const el = {
   judgeModalWarning: document.getElementById('judgeModalWarning'),
   confirmRevealJudgeBtn: document.getElementById('confirmRevealJudgeBtn'),
   judgeModalContent: document.getElementById('judgeModalContent'),
+
+  openRulesBtn: document.getElementById('openRulesBtn'),
+  openRulesFromHomeBtn: document.getElementById('openRulesFromHomeBtn'),
+  rulesModal: document.getElementById('rulesModal'),
+  closeRulesBtn: document.getElementById('closeRulesBtn'),
 };
 
 function escapeHtml(value) {
@@ -102,7 +109,10 @@ async function apiFetch(path, options = {}) {
   const res = await fetch(path, fetchOptions);
   const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
   if (!res.ok || !data.ok) {
-    throw new Error(data.error || `请求失败 (${res.status})`);
+    const err = new Error(data.error || `请求失败 (${res.status})`);
+    err.status = res.status;
+    err.code = data.code || '';
+    throw err;
   }
   return data;
 }
@@ -171,13 +181,37 @@ function renderRoomsList(rooms) {
             ${r.playerCount} 人 · 好人 ${r.goodWins} : ${r.evilWins} 坏人 · 更新于 ${escapeHtml(formatTime(r.updatedAt))}
           </div>
         </div>
-        <button class="btn btn-secondary btn-sm enter-room-btn" type="button" data-room-id="${escapeHtml(r.roomId)}">
-          进入
-        </button>
+        <div class="room-row-actions">
+          <button class="btn btn-secondary btn-sm enter-room-btn" type="button" data-room-id="${escapeHtml(r.roomId)}">
+            进入
+          </button>
+          <button class="btn btn-danger btn-sm delete-room-btn" type="button" data-room-id="${escapeHtml(r.roomId)}">
+            删除
+          </button>
+        </div>
       </div>
     `
     )
     .join('');
+}
+
+async function deleteRoom(roomId, fromRoomView = false) {
+  const cleanRoom = String(roomId || '').trim().toUpperCase();
+  if (!cleanRoom) return;
+  if (!window.confirm(`确定要彻底删除房间 ${cleanRoom} 吗？删除后对局数据将无法恢复。`)) {
+    return;
+  }
+  try {
+    await apiFetch(`/api/rooms/${encodeURIComponent(cleanRoom)}`, { method: 'DELETE' });
+    showToast(`房间 ${cleanRoom} 已删除`, 'success');
+    if (fromRoomView || appState.roomId === cleanRoom) {
+      leaveToHome();
+    } else {
+      await loadRoomsList();
+    }
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
 }
 
 async function enterRoom(roomId, joinIfLobby = false) {
@@ -253,6 +287,11 @@ async function refreshRoomState({ silent = false } = {}) {
       renderRoom();
     }
   } catch (err) {
+    if (err.code === 'ROOM_NOT_FOUND' || err.status === 404) {
+      showToast('该房间已不存在或已被删除', 'error');
+      leaveToHome();
+      return;
+    }
     if (!silent) showToast(err.message, 'error');
   } finally {
     appState.isFetching = false;
@@ -276,6 +315,23 @@ async function runRoomAction(endpoint, body, successMessage) {
   }
 }
 
+function formatPlannedRolesText(plannedRoles) {
+  if (!plannedRoles || !plannedRoles.length) return '';
+  return plannedRoles.map((r) => `${r.name}${r.count > 1 ? `×${r.count}` : ''}`).join('、');
+}
+
+function renderPlannedRolesBadges(plannedRoles) {
+  if (!plannedRoles || !plannedRoles.length) return '';
+  return plannedRoles
+    .map(
+      (r) =>
+        `<span class="pill ${r.alignment === 'good' ? 'pill-good' : 'pill-evil'}">${escapeHtml(r.name)}${
+          r.count > 1 ? ` ×${r.count}` : ''
+        }</span>`
+    )
+    .join('');
+}
+
 function renderRoom() {
   const s = appState.roomState;
   if (!s) return;
@@ -285,6 +341,15 @@ function renderRoom() {
   el.playerCountBadge.textContent = `${s.playerCount} 人`;
   el.versionBadge.textContent = `v${s.version}`;
   el.scoreSummaryText.textContent = `好人 ${s.goodWins} : ${s.evilWins} 坏人`;
+  if (s.phase !== 'lobby' && s.plannedRoles && s.plannedRoles.length) {
+    el.inGameRolesText.textContent = `本局板子：${formatPlannedRolesText(s.plannedRoles)}${
+      s.config.ladyOfLake ? ' · 含湖中女神' : ''
+    }`;
+    el.inGameRolesText.classList.remove('hidden');
+  } else {
+    el.inGameRolesText.textContent = '';
+    el.inGameRolesText.classList.add('hidden');
+  }
 
   // Perspective switcher
   const options = [];
@@ -481,6 +546,13 @@ function renderActionPanel(s) {
             : `<p class="muted-text" style="margin-top:8px;color:#fca5a5">${escapeHtml(
                 s.configValidation.error
               )}</p>`
+        }
+        ${
+          s.plannedRoles && s.plannedRoles.length
+            ? `<div class="planned-roles-bar"><span class="muted-text">本局将发角色：</span>${renderPlannedRolesBadges(
+                s.plannedRoles
+              )}</div>`
+            : ''
         }
       </div>
       <div class="action-buttons">
@@ -928,9 +1000,15 @@ el.joinRoomBtn.addEventListener('click', () => {
 el.refreshRoomsBtn.addEventListener('click', () => loadRoomsList());
 
 el.roomsList.addEventListener('click', (e) => {
-  const btn = e.target.closest('.enter-room-btn');
-  if (!btn) return;
-  enterRoom(btn.dataset.roomId, true);
+  const enterBtn = e.target.closest('.enter-room-btn');
+  if (enterBtn) {
+    enterRoom(enterBtn.dataset.roomId, true);
+    return;
+  }
+  const delBtn = e.target.closest('.delete-room-btn');
+  if (delBtn) {
+    deleteRoom(delBtn.dataset.roomId, false);
+  }
 });
 
 el.perspectiveSelect.addEventListener('change', () => {
@@ -959,6 +1037,7 @@ el.copyInviteBtn.addEventListener('click', async () => {
 });
 
 el.backHomeBtn.addEventListener('click', () => leaveToHome());
+el.deleteCurrentRoomBtn.addEventListener('click', () => deleteRoom(appState.roomId, true));
 
 el.toggleIdentityBtn.addEventListener('click', () => {
   appState.showIdentity = !appState.showIdentity;
@@ -1073,6 +1152,46 @@ el.closeJudgeBtn.addEventListener('click', () => {
 el.judgeModal.addEventListener('click', (e) => {
   if (e.target === el.judgeModal) {
     el.judgeModal.classList.add('hidden');
+  }
+});
+
+function switchRulesTab(tabKey) {
+  document.querySelectorAll('.rules-tab-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.rulesTab === tabKey);
+  });
+  document.getElementById('rulesTabRoles').classList.toggle('hidden', tabKey !== 'roles');
+  document.getElementById('rulesTabAllocation').classList.toggle('hidden', tabKey !== 'allocation');
+  document.getElementById('rulesTabFlow').classList.toggle('hidden', tabKey !== 'flow');
+}
+
+function openRulesModal(tabKey = 'roles') {
+  switchRulesTab(tabKey);
+  el.rulesModal.classList.remove('hidden');
+}
+
+function closeRulesModal() {
+  el.rulesModal.classList.add('hidden');
+}
+
+el.openRulesBtn.addEventListener('click', () => openRulesModal('roles'));
+el.openRulesFromHomeBtn.addEventListener('click', () => openRulesModal('allocation'));
+el.closeRulesBtn.addEventListener('click', () => closeRulesModal());
+
+el.rulesModal.addEventListener('click', (e) => {
+  if (e.target === el.rulesModal) {
+    closeRulesModal();
+    return;
+  }
+  const tabBtn = e.target.closest('.rules-tab-btn');
+  if (tabBtn) {
+    switchRulesTab(tabBtn.dataset.rulesTab);
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if (!el.rulesModal.classList.contains('hidden')) closeRulesModal();
+    if (!el.judgeModal.classList.contains('hidden')) el.judgeModal.classList.add('hidden');
   }
 });
 
