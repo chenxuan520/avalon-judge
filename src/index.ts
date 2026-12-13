@@ -33,6 +33,7 @@ export interface Env {
 
 interface RoomSummary {
   roomId: string;
+  version?: number;
   phase: RoomState['phase'];
   phaseLabel: string;
   playerCount: number;
@@ -102,6 +103,14 @@ function normalizeRoomId(raw: unknown): string {
     );
   }
   return normalized;
+}
+
+function decodeRoomParam(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new AvalonError(400, 'INVALID_ROOM_ID', '房间号 URL 编码无效');
+  }
 }
 
 function generateRoomId(length = 5): string {
@@ -175,6 +184,7 @@ function extractConfigPatch(raw: unknown): Partial<GameConfig> | undefined {
 function toRoomSummary(state: RoomState): RoomSummary {
   return {
     roomId: state.roomId,
+    version: state.version,
     phase: state.phase,
     phaseLabel: PHASE_LABELS[state.phase],
     playerCount: state.players.length,
@@ -347,6 +357,15 @@ export class RoomRegistry extends DurableObject<Env> {
 
       if (request.method === 'POST' && url.pathname === '/upsert') {
         const summary = (await request.json()) as RoomSummary;
+        const existing = rooms[summary.roomId];
+        if (
+          existing &&
+          (existing.updatedAt > summary.updatedAt ||
+            (existing.updatedAt === summary.updatedAt &&
+              (existing.version ?? 0) > (summary.version ?? 0)))
+        ) {
+          return jsonResponse({ ok: true, ignoredStale: true });
+        }
         rooms[summary.roomId] = summary;
         this.pruneAndSort(rooms, now);
         await this.ctx.storage.put('rooms', rooms);
@@ -370,25 +389,58 @@ export class RoomRegistry extends DurableObject<Env> {
 export class AvalonRoom extends DurableObject<Env> {
   private stateCache: RoomState | undefined;
   private loaded = false;
+  private opChain: Promise<void> = Promise.resolve();
+
+  private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.opChain.then(fn, fn);
+    this.opChain = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
+  private async syncRegistry(action: 'upsert' | 'remove', payload: unknown): Promise<void> {
+    try {
+      const registry = this.env.ROOM_REGISTRY.getByName('global');
+      await registry.fetch(`http://registry/${action}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+    } catch (err) {
+      console.error(`Registry ${action} failed:`, err);
+    }
+  }
+
+  private async purgeState(roomId?: string | null): Promise<void> {
+    this.stateCache = undefined;
+    this.loaded = true;
+    await this.ctx.storage.deleteAlarm();
+    await this.ctx.storage.deleteAll();
+    if (roomId) {
+      await this.syncRegistry('remove', { roomId });
+    }
+  }
 
   private async getState(): Promise<RoomState | undefined> {
     if (!this.loaded) {
       this.stateCache = await this.ctx.storage.get<RoomState>('state');
       this.loaded = true;
     }
+    if (this.stateCache && Date.now() - this.stateCache.updatedAt > ROOM_TTL_MS) {
+      await this.purgeState(this.stateCache.roomId);
+      return undefined;
+    }
     return this.stateCache;
   }
 
   private async saveState(state: RoomState): Promise<void> {
+    await this.ctx.storage.put('state', state);
+    await this.ctx.storage.setAlarm(state.updatedAt + ROOM_TTL_MS);
     this.stateCache = state;
     this.loaded = true;
-    await this.ctx.storage.put('state', state);
-    const registry = this.env.ROOM_REGISTRY.getByName('global');
-    await registry.fetch('http://registry/upsert', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(toRoomSummary(state)),
-    });
+    await this.syncRegistry('upsert', toRoomSummary(state));
   }
 
   private async requireState(): Promise<RoomState> {
@@ -399,172 +451,174 @@ export class AvalonRoom extends DurableObject<Env> {
     return state;
   }
 
+  async alarm(): Promise<void> {
+    await this.runSerialized(async () => {
+      const current = await this.getState();
+      if (current && Date.now() - current.updatedAt >= ROOM_TTL_MS) {
+        await this.purgeState(current.roomId);
+      }
+    });
+  }
+
   async fetch(request: Request): Promise<Response> {
-    try {
-      const url = new URL(request.url);
-      const path = url.pathname;
+    return this.runSerialized(async () => {
+      try {
+        const url = new URL(request.url);
+        const path = url.pathname;
 
-      if (request.method === 'POST' && path === '/init') {
-        const existing = await this.getState();
-        if (existing) {
-          throw new AvalonError(409, 'ROOM_EXISTS', `房间 ${existing.roomId} 已存在`);
+        if (request.method === 'POST' && path === '/init') {
+          const existing = await this.getState();
+          if (existing) {
+            throw new AvalonError(409, 'ROOM_EXISTS', `房间 ${existing.roomId} 已存在`);
+          }
+          const body = await readJsonBody(request);
+          const roomId = normalizeRoomId(body.roomId);
+          const host = typeof body.host === 'string' ? body.host : undefined;
+          const config = extractConfigPatch(body.config);
+          const state = createRoomState(roomId, { host, config });
+          await this.saveState(state);
+          return jsonResponse(
+            {
+              ok: true,
+              roomId: state.roomId,
+              state: buildPublicView(state, state.host ?? undefined),
+            },
+            201
+          );
         }
+
+        if (request.method === 'GET' && path === '/state') {
+          const state = await this.requireState();
+          const player = url.searchParams.get('player') ?? undefined;
+          return jsonResponse({
+            ok: true,
+            state: buildPublicView(state, player),
+          });
+        }
+
+        if (request.method === 'GET' && path === '/judge') {
+          const state = await this.requireState();
+          return jsonResponse({
+            ok: true,
+            state: buildJudgeView(state),
+          });
+        }
+
+        if ((request.method === 'DELETE' || request.method === 'POST') && path === '/delete') {
+          const existing = await this.getState();
+          const targetRoomId = existing?.roomId ?? url.searchParams.get('roomId') ?? null;
+          await this.purgeState(targetRoomId);
+          if (!existing) {
+            throw new AvalonError(404, 'ROOM_NOT_FOUND', '房间不存在或已被删除');
+          }
+          return jsonResponse({
+            ok: true,
+            deleted: true,
+            roomId: existing.roomId,
+          });
+        }
+
+        if (request.method !== 'POST') {
+          throw new AvalonError(405, 'METHOD_NOT_ALLOWED', '不支持的 HTTP 方法');
+        }
+
+        const current = await this.requireState();
+        const state = structuredClone(current);
         const body = await readJsonBody(request);
-        const roomId = normalizeRoomId(body.roomId);
-        const host = typeof body.host === 'string' ? body.host : undefined;
-        const config = extractConfigPatch(body.config);
-        const state = createRoomState(roomId, { host, config });
-        await this.saveState(state);
-        return jsonResponse(
-          {
-            ok: true,
-            roomId: state.roomId,
-            state: buildPublicView(state, state.host ?? undefined),
-          },
-          201
-        );
-      }
 
-      if (request.method === 'GET' && path === '/state') {
-        const state = await this.requireState();
-        const player = url.searchParams.get('player') ?? undefined;
-        return jsonResponse({
-          ok: true,
-          state: buildPublicView(state, player),
-        });
+        switch (path) {
+          case '/join': {
+            joinPlayer(state, body.player);
+            await this.saveState(state);
+            return jsonResponse({
+              ok: true,
+              state: buildPublicView(state, typeof body.player === 'string' ? body.player : undefined),
+            });
+          }
+          case '/leave': {
+            leavePlayer(state, body.player);
+            await this.saveState(state);
+            return jsonResponse({
+              ok: true,
+              state: buildPublicView(state),
+            });
+          }
+          case '/config': {
+            const patch = extractConfigPatch(body.config ?? body) ?? {};
+            updateConfig(state, patch);
+            await this.saveState(state);
+            return jsonResponse({
+              ok: true,
+              state: buildPublicView(state, typeof body.player === 'string' ? body.player : undefined),
+            });
+          }
+          case '/start': {
+            const seed = typeof body.seed === 'string' ? body.seed : undefined;
+            const shuffleSeats = typeof body.shuffleSeats === 'boolean' ? body.shuffleSeats : false;
+            startGame(state, { seed, shuffleSeats });
+            await this.saveState(state);
+            return jsonResponse({
+              ok: true,
+              state: buildPublicView(state, typeof body.player === 'string' ? body.player : undefined),
+            });
+          }
+          case '/propose': {
+            proposeTeam(state, body.player, body.team);
+            await this.saveState(state);
+            return jsonResponse({
+              ok: true,
+              state: buildPublicView(state, typeof body.player === 'string' ? body.player : undefined),
+            });
+          }
+          case '/vote': {
+            const approve = parseTeamVote(body);
+            submitTeamVote(state, body.player, approve);
+            await this.saveState(state);
+            return jsonResponse({
+              ok: true,
+              state: buildPublicView(state, typeof body.player === 'string' ? body.player : undefined),
+            });
+          }
+          case '/quest': {
+            const success = parseQuestVote(body);
+            submitQuestVote(state, body.player, success);
+            await this.saveState(state);
+            return jsonResponse({
+              ok: true,
+              state: buildPublicView(state, typeof body.player === 'string' ? body.player : undefined),
+            });
+          }
+          case '/lady': {
+            submitLadyInspect(state, body.player, body.target);
+            await this.saveState(state);
+            return jsonResponse({
+              ok: true,
+              state: buildPublicView(state, typeof body.player === 'string' ? body.player : undefined),
+            });
+          }
+          case '/assassinate': {
+            submitAssassinate(state, body.player, body.target);
+            await this.saveState(state);
+            return jsonResponse({
+              ok: true,
+              state: buildPublicView(state, typeof body.player === 'string' ? body.player : undefined),
+            });
+          }
+          case '/reset': {
+            resetRoom(state);
+            await this.saveState(state);
+            return jsonResponse({
+              ok: true,
+              state: buildPublicView(state, typeof body.player === 'string' ? body.player : undefined),
+            });
+          }
+          default:
+            return jsonResponse({ ok: false, code: 'NOT_FOUND', error: 'API 路径不存在' }, 404);
+        }
+      } catch (err) {
+        return errorResponse(err);
       }
-
-      if (request.method === 'GET' && path === '/judge') {
-        const state = await this.requireState();
-        return jsonResponse({
-          ok: true,
-          state: buildJudgeView(state),
-        });
-      }
-
-      if ((request.method === 'DELETE' || request.method === 'POST') && path === '/delete') {
-        const existing = await this.getState();
-        const targetRoomId = existing?.roomId ?? url.searchParams.get('roomId') ?? null;
-        this.stateCache = undefined;
-        this.loaded = true;
-        await this.ctx.storage.deleteAll();
-        if (targetRoomId) {
-          const registry = this.env.ROOM_REGISTRY.getByName('global');
-          await registry.fetch('http://registry/remove', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ roomId: targetRoomId }),
-          });
-        }
-        if (!existing) {
-          throw new AvalonError(404, 'ROOM_NOT_FOUND', '房间不存在或已被删除');
-        }
-        return jsonResponse({
-          ok: true,
-          deleted: true,
-          roomId: existing.roomId,
-        });
-      }
-
-      if (request.method !== 'POST') {
-        throw new AvalonError(405, 'METHOD_NOT_ALLOWED', '不支持的 HTTP 方法');
-      }
-
-      const state = await this.requireState();
-      const body = await readJsonBody(request);
-
-      switch (path) {
-        case '/join': {
-          joinPlayer(state, body.player);
-          await this.saveState(state);
-          return jsonResponse({
-            ok: true,
-            state: buildPublicView(state, typeof body.player === 'string' ? body.player : undefined),
-          });
-        }
-        case '/leave': {
-          leavePlayer(state, body.player);
-          await this.saveState(state);
-          return jsonResponse({
-            ok: true,
-            state: buildPublicView(state),
-          });
-        }
-        case '/config': {
-          const patch = extractConfigPatch(body) ?? {};
-          updateConfig(state, patch);
-          await this.saveState(state);
-          return jsonResponse({
-            ok: true,
-            state: buildPublicView(state, typeof body.player === 'string' ? body.player : undefined),
-          });
-        }
-        case '/start': {
-          const seed = typeof body.seed === 'string' ? body.seed : undefined;
-          const shuffleSeats = typeof body.shuffleSeats === 'boolean' ? body.shuffleSeats : false;
-          startGame(state, { seed, shuffleSeats });
-          await this.saveState(state);
-          return jsonResponse({
-            ok: true,
-            state: buildPublicView(state, typeof body.player === 'string' ? body.player : undefined),
-          });
-        }
-        case '/propose': {
-          proposeTeam(state, body.player, body.team);
-          await this.saveState(state);
-          return jsonResponse({
-            ok: true,
-            state: buildPublicView(state, typeof body.player === 'string' ? body.player : undefined),
-          });
-        }
-        case '/vote': {
-          const approve = parseTeamVote(body);
-          submitTeamVote(state, body.player, approve);
-          await this.saveState(state);
-          return jsonResponse({
-            ok: true,
-            state: buildPublicView(state, typeof body.player === 'string' ? body.player : undefined),
-          });
-        }
-        case '/quest': {
-          const success = parseQuestVote(body);
-          submitQuestVote(state, body.player, success);
-          await this.saveState(state);
-          return jsonResponse({
-            ok: true,
-            state: buildPublicView(state, typeof body.player === 'string' ? body.player : undefined),
-          });
-        }
-        case '/lady': {
-          submitLadyInspect(state, body.player, body.target);
-          await this.saveState(state);
-          return jsonResponse({
-            ok: true,
-            state: buildPublicView(state, typeof body.player === 'string' ? body.player : undefined),
-          });
-        }
-        case '/assassinate': {
-          submitAssassinate(state, body.player, body.target);
-          await this.saveState(state);
-          return jsonResponse({
-            ok: true,
-            state: buildPublicView(state, typeof body.player === 'string' ? body.player : undefined),
-          });
-        }
-        case '/reset': {
-          resetRoom(state);
-          await this.saveState(state);
-          return jsonResponse({
-            ok: true,
-            state: buildPublicView(state, typeof body.player === 'string' ? body.player : undefined),
-          });
-        }
-        default:
-          return jsonResponse({ ok: false, code: 'NOT_FOUND', error: 'API 路径不存在' }, 404);
-      }
-    } catch (err) {
-      return errorResponse(err);
-    }
+    });
   }
 }
 
@@ -625,7 +679,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
 
     const deleteRoomMatch = /^\/api\/rooms\/([^/]+)$/.exec(path);
     if (request.method === 'DELETE' && deleteRoomMatch) {
-      const roomId = normalizeRoomId(decodeURIComponent(deleteRoomMatch[1]));
+      const roomId = normalizeRoomId(decodeRoomParam(deleteRoomMatch[1]));
       const stub = env.AVALON_ROOMS.getByName(roomId);
       return await stub.fetch(`http://room/delete?roomId=${encodeURIComponent(roomId)}`, {
         method: 'DELETE',
@@ -636,7 +690,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
       path
     );
     if (roomMatch) {
-      const roomId = normalizeRoomId(decodeURIComponent(roomMatch[1]));
+      const roomId = normalizeRoomId(decodeRoomParam(roomMatch[1]));
       const action = roomMatch[2];
       const stub = env.AVALON_ROOMS.getByName(roomId);
       const forwardUrl = new URL(`http://room/${action}`);
@@ -660,6 +714,12 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === '/favicon.ico') {
+      return new Response(null, {
+        status: 204,
+        headers: { 'Cache-Control': 'public, max-age=86400' },
+      });
+    }
     if (url.pathname.startsWith('/api/')) {
       return handleApi(request, env, url);
     }

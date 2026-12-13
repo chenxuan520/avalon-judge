@@ -684,6 +684,18 @@ export function updateConfig(
     next.mode = 'custom';
   }
 
+  const changed =
+    next.mode !== state.config.mode ||
+    next.percival !== state.config.percival ||
+    next.morgana !== state.config.morgana ||
+    next.mordred !== state.config.mordred ||
+    next.oberon !== state.config.oberon ||
+    next.ladyOfLake !== state.config.ladyOfLake;
+
+  if (!changed) {
+    return state;
+  }
+
   state.config = next;
   addEvent(
     state,
@@ -930,6 +942,8 @@ export function submitTeamVote(
     } else {
       state.rejectTrack += 1;
       if (state.rejectTrack >= 5) {
+        state.proposedTeam = [];
+        state.teamVotes = {};
         state.winner = 'evil';
         state.winReason = 'five_rejections';
         state.phase = 'finished';
@@ -1139,6 +1153,9 @@ export function submitAssassinate(
   if (target.name === actor.name) {
     throw new AvalonError(400, 'CANNOT_ASSASSINATE_SELF', '刺客不能刺杀自己');
   }
+  if (target.alignment === 'evil' && target.role !== 'oberon') {
+    throw new AvalonError(400, 'CANNOT_ASSASSINATE_KNOWN_EVIL', '刺客不能刺杀已知的坏人队友');
+  }
 
   const hitMerlin = target.role === 'merlin';
   state.assassination = {
@@ -1276,7 +1293,7 @@ export function buildPublicView(state: RoomState, viewerName?: string): PublicVi
     seat: p.seat,
     isHost: state.host === p.name,
     isLeader: currentLeader === p.name && !isFinished,
-    isOnProposedTeam: state.proposedTeam.includes(p.name),
+    isOnProposedTeam: !isFinished && state.proposedTeam.includes(p.name),
     hasVotedTeam: Object.prototype.hasOwnProperty.call(state.teamVotes, p.name),
     hasSubmittedQuest: Object.prototype.hasOwnProperty.call(state.questVotes, p.name),
     hasLadyOfLake: state.ladyHolder === p.name,

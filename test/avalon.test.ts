@@ -244,13 +244,23 @@ describe('Avalon rules & adjudicator', () => {
       expect(state.proposalHistory[reject - 1].approved).toBe(false);
     }
 
-    // 5th consecutive rejection -> Evil wins immediately
+    // 5th consecutive rejection -> Evil wins immediately and clears proposedTeam
     const fifthLeader = getLeaderName(state);
     proposeTeam(state, fifthLeader, ['P1', 'P2']);
     rejectCurrentProposal(state);
     expect(state.phase).toBe('finished');
     expect(state.winner).toBe('evil');
     expect(state.winReason).toBe('five_rejections');
+    expect(state.proposedTeam).toEqual([]);
+    expect(buildPublicView(state).players.every((p) => !p.isOnProposedTeam)).toBe(true);
+
+    // No-op config update does not bump version or log event
+    const cfgRoom = createRoomState('CFG1');
+    const prevVersion = cfgRoom.version;
+    const prevEvents = cfgRoom.events.length;
+    updateConfig(cfgRoom, {});
+    expect(cfgRoom.version).toBe(prevVersion);
+    expect(cfgRoom.events).toHaveLength(prevEvents);
   });
 
   it('enforces quest voting rules and hides individual quest votes from public view', () => {
@@ -392,6 +402,18 @@ describe('Avalon rules & adjudicator', () => {
 
     expect(s1.phase).toBe('assassinate');
     expect(() => submitAssassinate(s1, merlin1.name, assassin1.name)).toThrowError(/刺客/);
+
+    // Known evil teammate (morgana) cannot be assassinated (400 CANNOT_ASSASSINATE_KNOWN_EVIL)
+    const morgana1 = s1.players.find((p) => p.role === 'morgana')!;
+    try {
+      submitAssassinate(s1, assassin1.name, morgana1.name);
+      expect.unreachable('Known evil assassination should throw');
+    } catch (err) {
+      expect(err).toBeInstanceOf(AvalonError);
+      expect((err as AvalonError).status).toBe(400);
+      expect((err as AvalonError).code).toBe('CANNOT_ASSASSINATE_KNOWN_EVIL');
+    }
+
     submitAssassinate(s1, assassin1.name, merlin1.name);
     expect(s1.phase).toBe('finished');
     expect(s1.winner).toBe('evil');
@@ -454,5 +476,24 @@ describe('Avalon rules & adjudicator', () => {
     expect(state.phase).toBe('finished');
     expect(state.winner).toBe('evil');
     expect(state.winReason).toBe('three_failed_quests');
+  });
+
+  it('allows Assassin to target Oberon in 7p game without leaking Oberon identity', () => {
+    const s7 = makeStartedRoom(7, undefined, 'oberon-assassinate');
+    const good7 = s7.players.filter((p) => p.alignment === 'good').map((p) => p.name);
+    const oberon7 = s7.players.find((p) => p.role === 'oberon')!;
+    const assassin7 = s7.players.find((p) => p.role === 'assassin')!;
+
+    for (const qSize of [2, 3, 3]) {
+      proposeTeam(s7, getLeaderName(s7), good7.slice(0, qSize));
+      approveCurrentProposal(s7);
+      good7.slice(0, qSize).forEach((p) => submitQuestVote(s7, p, true));
+    }
+
+    expect(s7.phase).toBe('assassinate');
+    submitAssassinate(s7, assassin7.name, oberon7.name);
+    expect(s7.phase).toBe('finished');
+    expect(s7.winner).toBe('good');
+    expect(s7.winReason).toBe('assassination_missed');
   });
 });

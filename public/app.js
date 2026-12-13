@@ -5,6 +5,7 @@ const STORAGE_AUTOREFRESH_KEY = 'avalon_judge_autorefresh';
 
 const appState = {
   roomId: null,
+  homeNickname: localStorage.getItem(STORAGE_NICKNAME_KEY) || '玩家1',
   playerName: localStorage.getItem(STORAGE_NICKNAME_KEY) || '玩家1',
   roomState: null,
   showIdentity: false,
@@ -14,6 +15,8 @@ const appState = {
   autoRefresh: localStorage.getItem(STORAGE_AUTOREFRESH_KEY) !== 'false',
   pollTimer: null,
   isFetching: false,
+  isSubmitting: false,
+  latestStateSeq: 0,
   judgeConfirmed: false,
 };
 
@@ -127,9 +130,10 @@ function syncUrlRoom(roomId) {
   window.history.replaceState({}, '', url.toString());
 }
 
-function setPlayerName(name) {
+function setHomeNickname(name) {
   const clean = String(name || '').trim();
   if (!clean) return;
+  appState.homeNickname = clean;
   appState.playerName = clean;
   localStorage.setItem(STORAGE_NICKNAME_KEY, clean);
   if (el.nicknameInput.value.trim() !== clean) {
@@ -137,11 +141,17 @@ function setPlayerName(name) {
   }
 }
 
+function setActivePerspective(name) {
+  const clean = String(name || '').trim();
+  if (!clean) return;
+  appState.playerName = clean;
+}
+
 function startPolling() {
   stopPolling();
   if (!appState.roomId || !appState.autoRefresh) return;
   appState.pollTimer = setInterval(() => {
-    if (!document.hidden && appState.roomId && !appState.isFetching) {
+    if (!document.hidden && appState.roomId && !appState.isFetching && !appState.isSubmitting) {
       refreshRoomState({ silent: true });
     }
   }, 3000);
@@ -220,8 +230,15 @@ async function enterRoom(roomId, joinIfLobby = false) {
     showToast('请输入房间号', 'error');
     return;
   }
-  const nickname = el.nicknameInput.value.trim() || appState.playerName || '玩家1';
-  setPlayerName(nickname);
+  const nickname = el.nicknameInput.value.trim() || appState.homeNickname || '玩家1';
+  if (joinIfLobby) {
+    setHomeNickname(nickname);
+  } else {
+    appState.homeNickname = nickname;
+    setActivePerspective(nickname);
+  }
+
+  const enterSeq = ++appState.latestStateSeq;
 
   try {
     let data = await apiFetch(
@@ -239,6 +256,8 @@ async function enterRoom(roomId, joinIfLobby = false) {
       });
     }
 
+    if (enterSeq !== appState.latestStateSeq) return;
+
     appState.roomId = cleanRoom;
     appState.roomState = data.state;
     appState.showIdentity = false;
@@ -254,15 +273,23 @@ async function enterRoom(roomId, joinIfLobby = false) {
     showToast(err.message, 'error');
     if (appState.roomId === cleanRoom) {
       leaveToHome();
+    } else if (!appState.roomId) {
+      syncUrlRoom(null);
+      loadRoomsList();
     }
   }
 }
 
 function leaveToHome() {
   stopPolling();
+  appState.latestStateSeq += 1;
   appState.roomId = null;
   appState.roomState = null;
   appState.showIdentity = false;
+  appState.judgeConfirmed = false;
+  appState.playerName = appState.homeNickname;
+  el.nicknameInput.value = appState.homeNickname;
+  el.judgeModal.classList.add('hidden');
   syncUrlRoom(null);
   el.roomView.classList.add('hidden');
   el.homeView.classList.remove('hidden');
@@ -270,23 +297,39 @@ function leaveToHome() {
 }
 
 async function refreshRoomState({ silent = false } = {}) {
-  if (!appState.roomId) return;
+  const targetRoom = appState.roomId;
+  const targetPlayer = appState.playerName;
+  if (!targetRoom) return;
+  const reqSeq = ++appState.latestStateSeq;
   appState.isFetching = true;
   try {
     const data = await apiFetch(
-      `/api/rooms/${encodeURIComponent(appState.roomId)}/state?player=${encodeURIComponent(appState.playerName)}`
+      `/api/rooms/${encodeURIComponent(targetRoom)}/state?player=${encodeURIComponent(targetPlayer)}`
     );
+    if (
+      reqSeq !== appState.latestStateSeq ||
+      appState.roomId !== targetRoom ||
+      appState.playerName !== targetPlayer
+    ) {
+      return;
+    }
     const prevVersion = appState.roomState?.version;
     const prevPhase = appState.roomState?.phase;
     appState.roomState = data.state;
     if (prevPhase !== data.state.phase) {
       appState.selectedTeam = [];
       appState.selectedTarget = '';
+      if (prevPhase === 'lobby' || data.state.phase === 'lobby') {
+        appState.showIdentity = false;
+        appState.judgeConfirmed = false;
+        el.judgeModal.classList.add('hidden');
+      }
     }
     if (prevVersion !== data.state.version || !silent) {
       renderRoom();
     }
   } catch (err) {
+    if (appState.roomId !== targetRoom) return;
     if (err.code === 'ROOM_NOT_FOUND' || err.status === 404) {
       showToast('该房间已不存在或已被删除', 'error');
       leaveToHome();
@@ -299,19 +342,39 @@ async function refreshRoomState({ silent = false } = {}) {
 }
 
 async function runRoomAction(endpoint, body, successMessage) {
-  if (!appState.roomId) return;
+  const targetRoom = appState.roomId;
+  if (!targetRoom || appState.isSubmitting) return;
+  appState.isSubmitting = true;
+  const reqSeq = ++appState.latestStateSeq;
   try {
-    const data = await apiFetch(`/api/rooms/${encodeURIComponent(appState.roomId)}/${endpoint}`, {
+    const data = await apiFetch(`/api/rooms/${encodeURIComponent(targetRoom)}/${endpoint}`, {
       method: 'POST',
       body: { player: appState.playerName, ...body },
     });
+    if (appState.roomId !== targetRoom || reqSeq !== appState.latestStateSeq) {
+      return;
+    }
+    const prevPhase = appState.roomState?.phase;
     appState.roomState = data.state;
     appState.selectedTeam = [];
     appState.selectedTarget = '';
+    if (prevPhase && prevPhase !== data.state.phase && (prevPhase === 'lobby' || data.state.phase === 'lobby')) {
+      appState.showIdentity = false;
+      appState.judgeConfirmed = false;
+      el.judgeModal.classList.add('hidden');
+    }
     renderRoom();
     if (successMessage) showToast(successMessage, 'success');
   } catch (err) {
+    if (appState.roomId !== targetRoom) return;
+    if (err.code === 'ROOM_NOT_FOUND' || err.status === 404) {
+      showToast('该房间已不存在或已被删除', 'error');
+      leaveToHome();
+      return;
+    }
     showToast(err.message, 'error');
+  } finally {
+    appState.isSubmitting = false;
   }
 }
 
@@ -489,9 +552,12 @@ function renderActionPanel(s) {
     const isAuto = s.config.mode === 'auto';
     const joinBtnHtml = me
       ? `<button id="leaveRoomBtn" class="btn btn-ghost" type="button">离开座位</button>`
-      : `<button id="seatJoinBtn" class="btn btn-primary" type="button">以「${escapeHtml(
-          appState.playerName
-        )}」入座</button>`;
+      : `<div class="inline-row" style="flex:1;min-width:220px">
+          <input id="seatNicknameInput" type="text" maxlength="24" value="${escapeHtml(
+            appState.playerName
+          )}" placeholder="输入你的昵称" autocomplete="off" />
+          <button id="seatJoinBtn" class="btn btn-primary" type="button">加入座位</button>
+        </div>`;
 
     const botBtnHtml =
       s.playerCount < 5
@@ -719,13 +785,16 @@ function renderActionPanel(s) {
       return;
     }
 
-    const targets = s.players.filter((p) => p.name !== appState.playerName).map((p) => p.name);
+    const knownEvil = new Set((s.privateView?.vision || []).map((v) => v.name));
+    const targets = s.players
+      .filter((p) => p.name !== appState.playerName && !knownEvil.has(p.name))
+      .map((p) => p.name);
     if (!targets.includes(appState.selectedTarget)) {
       appState.selectedTarget = '';
     }
 
     el.actionBody.innerHTML = `
-      <p>你是刺客！好人已达成 3 次任务成功，刺中「梅林」即可逆转获胜。请选择你的刺杀目标：</p>
+      <p>你是刺客！好人已达成 3 次任务成功，刺中「梅林」即可逆转获胜。请选择你的刺杀目标<span class="muted-text">（已自动排除自己与夜间已知的坏人队友）</span>：</p>
       <div class="team-picker">
         ${targets
           .map((name) => {
@@ -761,32 +830,34 @@ function renderActionPanel(s) {
           : ''
       }
     </div>
-    <table class="reveal-table">
-      <thead>
-        <tr>
-          <th>座位</th>
-          <th>玩家</th>
-          <th>阵营</th>
-          <th>角色</th>
-        </tr>
-      </thead>
-      <tbody>
-        ${s.players
-          .map(
-            (p) => `
-            <tr>
-              <td>#${p.seat + 1}</td>
-              <td>${escapeHtml(p.name)}</td>
-              <td><span class="pill ${p.alignment === 'good' ? 'pill-good' : 'pill-evil'}">${escapeHtml(
-              p.alignmentName
-            )}</span></td>
-              <td><strong>${escapeHtml(p.roleName)}</strong></td>
-            </tr>
-          `
-          )
-          .join('')}
-      </tbody>
-    </table>
+    <div class="rules-table-wrap">
+      <table class="reveal-table">
+        <thead>
+          <tr>
+            <th>座位</th>
+            <th>玩家</th>
+            <th>阵营</th>
+            <th>角色</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${s.players
+            .map(
+              (p) => `
+              <tr>
+                <td>#${p.seat + 1}</td>
+                <td>${escapeHtml(p.name)}</td>
+                <td><span class="pill ${p.alignment === 'good' ? 'pill-good' : 'pill-evil'}">${escapeHtml(
+                p.alignmentName
+              )}</span></td>
+                <td><strong>${escapeHtml(p.roleName)}</strong></td>
+              </tr>
+            `
+            )
+            .join('')}
+        </tbody>
+      </table>
+    </div>
     <div class="action-buttons">
       <button id="resetRoomBtn" class="btn btn-primary" type="button">再来一局（保留玩家）</button>
     </div>
@@ -907,29 +978,31 @@ async function loadJudgeView() {
     const j = data.state;
     const rolesHtml = `
       <h4>全场角色底牌</h4>
-      <table class="reveal-table">
-        <thead><tr><th>座位</th><th>玩家</th><th>阵营</th><th>角色</th></tr></thead>
-        <tbody>
-          ${j.allRoles
-            .map(
-              (r) => `
-              <tr>
-                <td>#${r.seat + 1}</td>
-                <td>${escapeHtml(r.name)}</td>
-                <td>${
-                  r.alignment
-                    ? `<span class="pill ${r.alignment === 'good' ? 'pill-good' : 'pill-evil'}">${escapeHtml(
-                        r.alignmentName
-                      )}</span>`
-                    : '-'
-                }</td>
-                <td>${escapeHtml(r.roleName || '未发牌')}</td>
-              </tr>
-            `
-            )
-            .join('')}
-        </tbody>
-      </table>
+      <div class="rules-table-wrap">
+        <table class="reveal-table">
+          <thead><tr><th>座位</th><th>玩家</th><th>阵营</th><th>角色</th></tr></thead>
+          <tbody>
+            ${j.allRoles
+              .map(
+                (r) => `
+                <tr>
+                  <td>#${r.seat + 1}</td>
+                  <td>${escapeHtml(r.name)}</td>
+                  <td>${
+                    r.alignment
+                      ? `<span class="pill ${r.alignment === 'good' ? 'pill-good' : 'pill-evil'}">${escapeHtml(
+                          r.alignmentName
+                        )}</span>`
+                      : '-'
+                  }</td>
+                  <td>${escapeHtml(r.roleName || '未发牌')}</td>
+                </tr>
+              `
+              )
+              .join('')}
+          </tbody>
+        </table>
+      </div>
     `;
 
     const questsDetailHtml = Object.keys(j.questVotesByPlayer).length
@@ -974,9 +1047,11 @@ async function loadJudgeView() {
 
 // Event Listeners
 el.createRoomBtn.addEventListener('click', async () => {
+  if (appState.isSubmitting) return;
   const nickname = el.nicknameInput.value.trim() || '玩家1';
-  setPlayerName(nickname);
+  setHomeNickname(nickname);
   const customId = el.customRoomIdInput.value.trim().toUpperCase();
+  appState.isSubmitting = true;
   try {
     const data = await apiFetch('/api/rooms', {
       method: 'POST',
@@ -990,11 +1065,21 @@ el.createRoomBtn.addEventListener('click', async () => {
     showToast(`房间 ${data.roomId} 创建成功`, 'success');
   } catch (err) {
     showToast(err.message, 'error');
+  } finally {
+    appState.isSubmitting = false;
   }
+});
+
+el.customRoomIdInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') el.createRoomBtn.click();
 });
 
 el.joinRoomBtn.addEventListener('click', () => {
   enterRoom(el.joinRoomIdInput.value, true);
+});
+
+el.joinRoomIdInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') el.joinRoomBtn.click();
 });
 
 el.refreshRoomsBtn.addEventListener('click', () => loadRoomsList());
@@ -1012,7 +1097,7 @@ el.roomsList.addEventListener('click', (e) => {
 });
 
 el.perspectiveSelect.addEventListener('change', () => {
-  setPlayerName(el.perspectiveSelect.value);
+  setActivePerspective(el.perspectiveSelect.value);
   appState.showIdentity = false;
   refreshRoomState();
 });
@@ -1059,14 +1144,23 @@ el.actionBody.addEventListener('click', async (e) => {
   if (!btn) return;
 
   if (btn.id === 'seatJoinBtn') {
+    const seatInput = document.getElementById('seatNicknameInput');
+    const chosen = seatInput ? seatInput.value.trim() : appState.playerName;
+    if (!chosen) {
+      showToast('请输入你的玩家昵称', 'error');
+      return;
+    }
+    setHomeNickname(chosen);
     await runRoomAction('join', {}, `已以「${appState.playerName}」加入房间`);
   } else if (btn.id === 'leaveRoomBtn') {
     await runRoomAction('leave', {}, '已离开座位');
   } else if (btn.id === 'fillBotsBtn') {
+    if (appState.isSubmitting) return;
     const s = appState.roomState;
     if (!s) return;
     const existing = new Set(s.players.map((p) => p.name));
     let idx = 1;
+    appState.isSubmitting = true;
     try {
       let currentCount = s.playerCount;
       while (currentCount < 5) {
@@ -1081,12 +1175,18 @@ el.actionBody.addEventListener('click', async (e) => {
         appState.roomState = res.state;
         currentCount = res.state.playerCount;
       }
+      appState.latestStateSeq += 1;
       renderRoom();
       showToast('已补齐至 5 名玩家', 'success');
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      appState.isSubmitting = false;
     }
   } else if (btn.id === 'startGameBtn') {
+    appState.showIdentity = false;
+    appState.judgeConfirmed = false;
+    el.judgeModal.classList.add('hidden');
     await runRoomAction('start', {}, '游戏已开始，点击“显示我的身份”查看角色');
   } else if (btn.classList.contains('team-member-btn')) {
     const name = btn.dataset.player;
@@ -1116,15 +1216,18 @@ el.actionBody.addEventListener('click', async (e) => {
   } else if (btn.id === 'submitAssassinateBtn') {
     await runRoomAction('assassinate', { target: appState.selectedTarget }, '刺杀判定已完成');
   } else if (btn.id === 'resetRoomBtn') {
+    appState.showIdentity = false;
+    appState.judgeConfirmed = false;
+    el.judgeModal.classList.add('hidden');
     await runRoomAction('reset', {}, '房间已重置，可开始新一局');
   }
 });
 
-document.querySelector('.tab-group').addEventListener('click', (e) => {
+document.getElementById('historyTabGroup').addEventListener('click', (e) => {
   const btn = e.target.closest('.tab-btn');
   if (!btn) return;
   appState.activeTab = btn.dataset.tab;
-  document.querySelectorAll('.tab-btn').forEach((b) => {
+  document.querySelectorAll('#historyTabGroup .tab-btn').forEach((b) => {
     b.classList.toggle('active', b === btn);
   });
   if (appState.roomState) renderHistoryPanel(appState.roomState);
@@ -1203,12 +1306,13 @@ document.addEventListener('visibilitychange', () => {
 
 // Init
 (function init() {
-  el.nicknameInput.value = appState.playerName;
+  el.nicknameInput.value = appState.homeNickname;
   el.autoRefreshToggle.checked = appState.autoRefresh;
   const params = new URLSearchParams(window.location.search);
   const initialRoom = params.get('room');
   if (initialRoom) {
-    enterRoom(initialRoom, true);
+    const hasSavedNickname = Boolean(localStorage.getItem(STORAGE_NICKNAME_KEY));
+    enterRoom(initialRoom, hasSavedNickname);
   } else {
     loadRoomsList();
   }
