@@ -1,0 +1,443 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { RoomState } from '../src/avalon';
+
+interface HookArgs {
+  key: string;
+  value?: string;
+}
+
+class MockBlobStore {
+  data = new Map<string, string>();
+  beforeGet?: (args: HookArgs, store: MockBlobStore) => Promise<void> | void;
+  beforeSet?: (args: HookArgs, store: MockBlobStore) => Promise<void> | void;
+  beforeDelete?: (args: HookArgs, store: MockBlobStore) => Promise<void> | void;
+  lastConsistencyOptions: Array<string | undefined> = [];
+
+  private normalizeCosKey(rawKey: string): string {
+    try {
+      return decodeURIComponent(rawKey);
+    } catch {
+      return rawKey;
+    }
+  }
+
+  async set(key: string, value: string): Promise<void> {
+    if (this.beforeSet) {
+      await this.beforeSet({ key, value }, this);
+    }
+    this.data.set(this.normalizeCosKey(key), value);
+  }
+
+  async setJSON(key: string, value: unknown): Promise<void> {
+    await this.set(key, JSON.stringify(value));
+  }
+
+  async get(
+    key: string,
+    options?: { type?: 'text' | 'json'; consistency?: 'strong' | 'eventual' }
+  ): Promise<unknown> {
+    if (this.beforeGet) {
+      await this.beforeGet({ key }, this);
+    }
+    const raw = this.data.get(this.normalizeCosKey(key));
+    if (raw === undefined) {
+      return null;
+    }
+    if (options?.type === 'json') {
+      return JSON.parse(raw);
+    }
+    return raw;
+  }
+
+  async delete(key: string): Promise<void> {
+    if (this.beforeDelete) {
+      await this.beforeDelete({ key }, this);
+    }
+    this.data.delete(this.normalizeCosKey(key));
+  }
+
+  async list(options?: { prefix?: string }): Promise<{ blobs: Array<{ key: string; etag: string }>; directories: string[] }> {
+    const prefix = options?.prefix ?? '';
+    const blobs: Array<{ key: string; etag: string }> = [];
+    for (const key of this.data.keys()) {
+      if (key.startsWith(prefix)) {
+        blobs.push({ key, etag: `"etag-${key}"` });
+      }
+    }
+    blobs.sort((a, b) => a.key.localeCompare(b.key));
+    return { blobs, directories: [] };
+  }
+}
+
+let activeStore = new MockBlobStore();
+
+vi.mock('@edgeone/pages-blob', () => ({
+  getStore: vi.fn((opts: string | { name: string; consistency?: string }) => {
+    const consistency = typeof opts === 'string' ? undefined : opts.consistency;
+    activeStore.lastConsistencyOptions.push(consistency);
+    return activeStore;
+  }),
+}));
+
+import { onRequest } from '../src/edgeone-handler';
+
+async function callApi(
+  urlPath: string,
+  options?: {
+    method?: string;
+    body?: unknown;
+    headers?: Record<string, string>;
+    env?: Record<string, string>;
+  }
+) {
+  const fullUrl = urlPath.startsWith('http')
+    ? urlPath
+    : `https://pages-pro-54-f7b4.pages-scf-gz-pro.qcloudteo.com${urlPath}`;
+  const req = new Request(fullUrl, {
+    method: options?.method ?? 'GET',
+    headers: {
+      ...(options?.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...(options?.headers ?? {}),
+    },
+    body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
+  const res = await onRequest({ request: req, env: options?.env });
+  const text = await res.text();
+  let json: Record<string, any> | null = null;
+  try {
+    json = JSON.parse(text) as Record<string, any>;
+  } catch {
+    json = null;
+  }
+  return { res, text, json };
+}
+
+async function createFivePlayerStartedRoom(players: string[], seed = 'unit-seed') {
+  const created = await callApi('/api/rooms', {
+    method: 'POST',
+    body: { host: players[0] },
+  });
+  expect(created.res.status).toBe(201);
+  const roomId = created.json!.roomId as string;
+
+  for (const p of players.slice(1)) {
+    const joined = await callApi(`/api/rooms/${roomId}/join`, {
+      method: 'POST',
+      body: { player: p },
+    });
+    expect(joined.res.status).toBe(200);
+  }
+
+  const started = await callApi(`/api/rooms/${roomId}/start`, {
+    method: 'POST',
+    body: { seed },
+  });
+  expect(started.res.status).toBe(200);
+  return { roomId, state: started.json!.state };
+}
+
+describe('EdgeOne handler & Blob concurrency', () => {
+  beforeEach(() => {
+    activeStore = new MockBlobStore();
+  });
+
+  it('always requests strong consistency on Blob store', async () => {
+    await callApi('/api/rooms');
+    expect(activeStore.lastConsistencyOptions).toEqual(['strong']);
+  });
+
+  it('handles player names containing %, %20, and / cleanly without soft-locking ballots', async () => {
+    const players = ['100%', 'A%20B', 'P/3', '玩家4', '玩家5'];
+    const { roomId, state } = await createFivePlayerStartedRoom(players, 'pct-seed');
+
+    const proposed = await callApi(`/api/rooms/${roomId}/propose`, {
+      method: 'POST',
+      body: { player: state.currentLeader, team: ['100%', 'A%20B'] },
+    });
+    expect(proposed.res.status).toBe(200);
+
+    // Concurrent votes across containers simulated by calling ballot + state hydration
+    for (const p of players) {
+      const voted = await callApi(`/api/rooms/${roomId}/vote`, {
+        method: 'POST',
+        body: { player: p, approve: true },
+      });
+      expect(voted.res.status).toBe(200);
+    }
+
+    const afterVotes = await callApi(`/api/rooms/${roomId}/state?player=${encodeURIComponent('100%')}`);
+    expect(afterVotes.res.status).toBe(200);
+    expect(afterVotes.json!.state.phase).toBe('quest_vote');
+
+    // Also test quest votes by 100% and A%20B
+    for (const member of ['100%', 'A%20B']) {
+      const q = await callApi(`/api/rooms/${roomId}/quest`, {
+        method: 'POST',
+        body: { player: member, success: true },
+      });
+      expect(q.res.status).toBe(200);
+    }
+    const afterQuest = await callApi(`/api/rooms/${roomId}/state`);
+    expect(afterQuest.json!.state.questHistory).toHaveLength(1);
+    expect(afterQuest.json!.state.questHistory[0].passed).toBe(true);
+  });
+
+  it('does not resurrect a deleted room when hydrateVotes reloads before saving', async () => {
+    const players = ['P1', 'P2', 'P3', 'P4', 'P5'];
+    const { roomId, state } = await createFivePlayerStartedRoom(players);
+    await callApi(`/api/rooms/${roomId}/propose`, {
+      method: 'POST',
+      body: { player: state.currentLeader, team: ['P1', 'P2'] },
+    });
+
+    // Simulate a ballot left from another container without yet writing rooms/<id>.json
+    const raw = JSON.parse(activeStore.data.get(`rooms/${roomId}.json`)!) as RoomState;
+    const seq = raw.events[raw.events.length - 1].seq;
+    const epoch = `${raw.createdAt}-${raw.phase}-${seq}`;
+    const encoder = new TextEncoder();
+    const p1Hex = Array.from(encoder.encode('P1'), (b) => b.toString(16).padStart(2, '0')).join('');
+    await activeStore.setJSON(`votes/${roomId}/${epoch}/${p1Hex}.json`, {
+      player: 'P1',
+      value: true,
+      ts: Date.now(),
+    });
+
+    // Delete primary room during hydrateVotes' pre-write verification check
+    let roomReads = 0;
+    activeStore.beforeGet = ({ key }) => {
+      if (key === `rooms/${roomId}.json`) {
+        roomReads += 1;
+        if (roomReads === 2) {
+          activeStore.data.delete(`rooms/${roomId}.json`);
+        }
+      }
+    };
+
+    const res = await callApi(`/api/rooms/${roomId}/state`);
+    expect(res.res.status).toBe(404);
+    expect(res.json!.code).toBe('ROOM_NOT_FOUND');
+    expect(activeStore.data.has(`rooms/${roomId}.json`)).toBe(false);
+  });
+
+  it('does not overwrite a recreated room with same roomId during hydrateVotes', async () => {
+    const players = ['P1', 'P2', 'P3', 'P4', 'P5'];
+    const { roomId, state } = await createFivePlayerStartedRoom(players);
+    await callApi(`/api/rooms/${roomId}/propose`, {
+      method: 'POST',
+      body: { player: state.currentLeader, team: ['P1', 'P2'] },
+    });
+
+    const oldRaw = JSON.parse(activeStore.data.get(`rooms/${roomId}.json`)!) as RoomState;
+    const seq = oldRaw.events[oldRaw.events.length - 1].seq;
+    const epoch = `${oldRaw.createdAt}-${oldRaw.phase}-${seq}`;
+    const encoder = new TextEncoder();
+    const p1Hex = Array.from(encoder.encode('P1'), (b) => b.toString(16).padStart(2, '0')).join('');
+    await activeStore.setJSON(`votes/${roomId}/${epoch}/${p1Hex}.json`, {
+      player: 'P1',
+      value: true,
+      ts: Date.now(),
+    });
+
+    const recreatedCreatedAt = oldRaw.createdAt + 50000;
+    let roomReads = 0;
+    activeStore.beforeGet = ({ key }) => {
+      if (key === `rooms/${roomId}.json`) {
+        roomReads += 1;
+        if (roomReads === 2) {
+          const newRoom: RoomState = {
+            ...structuredClone(oldRaw),
+            createdAt: recreatedCreatedAt,
+            updatedAt: recreatedCreatedAt,
+            version: 1,
+            phase: 'lobby',
+            players: [{ name: 'NEW_HOST', seat: 0, role: null, alignment: null }],
+            teamVotes: {},
+            questVotes: {},
+            events: [{ seq: 1, type: 'room_created', message: 'new', timestamp: recreatedCreatedAt }],
+          };
+          activeStore.data.set(`rooms/${roomId}.json`, JSON.stringify(newRoom));
+        }
+      }
+    };
+
+    const res = await callApi(`/api/rooms/${roomId}/state`);
+    expect(res.res.status).toBe(200);
+    expect(res.json!.state.phase).toBe('lobby');
+    expect(res.json!.state.players.map((p: { name: string }) => p.name)).toEqual(['NEW_HOST']);
+
+    const storedAfter = JSON.parse(activeStore.data.get(`rooms/${roomId}.json`)!) as RoomState;
+    expect(storedAfter.createdAt).toBe(recreatedCreatedAt);
+    expect(storedAfter.phase).toBe('lobby');
+  });
+
+  it('merges disjoint concurrent votes across containers without losing earlier votes', async () => {
+    const players = ['P1', 'P2', 'P3', 'P4', 'P5'];
+    const { roomId, state } = await createFivePlayerStartedRoom(players);
+    await callApi(`/api/rooms/${roomId}/propose`, {
+      method: 'POST',
+      body: { player: state.currentLeader, team: ['P1', 'P2'] },
+    });
+
+    const baseRaw = JSON.parse(activeStore.data.get(`rooms/${roomId}.json`)!) as RoomState;
+    const seq = baseRaw.events[baseRaw.events.length - 1].seq;
+    const epoch = `${baseRaw.createdAt}-${baseRaw.phase}-${seq}`;
+    const encoder = new TextEncoder();
+    const hex = (name: string) =>
+      Array.from(encoder.encode(name), (b) => b.toString(16).padStart(2, '0')).join('');
+
+    // Container B writes P2 ballot first
+    await activeStore.setJSON(`votes/${roomId}/${epoch}/${hex('P2')}.json`, {
+      player: 'P2',
+      value: true,
+      ts: Date.now(),
+    });
+
+    // Between initial read and pre-write check, Container A bumps version with P1's vote
+    let roomReads = 0;
+    activeStore.beforeGet = ({ key }) => {
+      if (key === `rooms/${roomId}.json`) {
+        roomReads += 1;
+        if (roomReads === 2) {
+          const bumped: RoomState = {
+            ...structuredClone(baseRaw),
+            version: baseRaw.version + 1,
+            updatedAt: baseRaw.updatedAt + 10,
+            teamVotes: { P1: false },
+          };
+          activeStore.data.set(`rooms/${roomId}.json`, JSON.stringify(bumped));
+        }
+      }
+    };
+
+    const res = await callApi(`/api/rooms/${roomId}/state`);
+    expect(res.res.status).toBe(200);
+    const storedAfter = JSON.parse(activeStore.data.get(`rooms/${roomId}.json`)!) as RoomState;
+    expect(storedAfter.teamVotes).toEqual({ P1: false, P2: true });
+  });
+
+  it('cleans up newly written ballot and returns 404 if room is deleted during vote', async () => {
+    const players = ['P1', 'P2', 'P3', 'P4', 'P5'];
+    const { roomId, state } = await createFivePlayerStartedRoom(players);
+    await callApi(`/api/rooms/${roomId}/propose`, {
+      method: 'POST',
+      body: { player: state.currentLeader, team: ['P1', 'P2'] },
+    });
+
+    // When ballot blob is written, simulate concurrent DELETE removing rooms/<roomId>.json
+    activeStore.beforeSet = ({ key }) => {
+      if (key.startsWith(`votes/${roomId}/`)) {
+        activeStore.data.delete(`rooms/${roomId}.json`);
+      }
+    };
+
+    const res = await callApi(`/api/rooms/${roomId}/vote`, {
+      method: 'POST',
+      body: { player: 'P1', approve: true },
+    });
+    expect(res.res.status).toBe(404);
+    expect(res.json!.code).toBe('ROOM_NOT_FOUND');
+
+    const remainingBallots = await activeStore.list({ prefix: `votes/${roomId}/` });
+    expect(remainingBallots.blobs).toHaveLength(0);
+  });
+
+  it('ignores malformed room and ballot JSON blobs cleanly without bricking endpoints', async () => {
+    const created = await callApi('/api/rooms', {
+      method: 'POST',
+      body: { host: 'HostA' },
+    });
+    const roomId = created.json!.roomId as string;
+
+    // Corrupt room entry + partial room object
+    activeStore.data.set('rooms/CORRUPT1.json', '{not valid json');
+    activeStore.data.set('rooms/PARTIAL2.json', JSON.stringify({ roomId: 'PARTIAL2' }));
+
+    const listRes = await callApi('/api/rooms');
+    expect(listRes.res.status).toBe(200);
+    expect(listRes.json!.rooms).toHaveLength(1);
+    expect(listRes.json!.rooms[0].roomId).toBe(roomId);
+
+    // Join 5, start, propose, and inject a corrupt ballot blob
+    for (const p of ['P2', 'P3', 'P4', 'P5']) {
+      await callApi(`/api/rooms/${roomId}/join`, { method: 'POST', body: { player: p } });
+    }
+    const started = await callApi(`/api/rooms/${roomId}/start`, { method: 'POST', body: { seed: 'c1' } });
+    await callApi(`/api/rooms/${roomId}/propose`, {
+      method: 'POST',
+      body: { player: started.json!.state.currentLeader, team: ['HostA', 'P2'] },
+    });
+
+    const raw = JSON.parse(activeStore.data.get(`rooms/${roomId}.json`)!) as RoomState;
+    const seq = raw.events[raw.events.length - 1].seq;
+    const epoch = `${raw.createdAt}-${raw.phase}-${seq}`;
+    activeStore.data.set(`votes/${roomId}/${epoch}/deadbeef.json`, '{corrupt ballot');
+
+    const stateRes = await callApi(`/api/rooms/${roomId}/state`);
+    expect(stateRes.res.status).toBe(200);
+    expect(stateRes.json!.state.phase).toBe('team_vote');
+  });
+
+  it('hardens resolvePublicOrigin against spoofed headers and honors eo-pages-host', async () => {
+    const spoofed = await callApi('/api/docs', {
+      headers: {
+        'X-Forwarded-Host': 'evil.example',
+        'X-Forwarded-Proto': 'javascript',
+        Origin: 'https://attacker.example',
+        Referer: 'https://attacker.example/path',
+      },
+    });
+    expect(spoofed.res.status).toBe(200);
+    expect(spoofed.json!.baseUrl).toBe('https://avalon.androidftp.top');
+
+    const withEoHost = await callApi('/api/docs', {
+      headers: {
+        'eo-pages-host': 'avalon.androidftp.top',
+        'X-Forwarded-Host': 'evil.example',
+      },
+    });
+    expect(withEoHost.res.status).toBe(200);
+    expect(withEoHost.json!.baseUrl).toBe('https://avalon.androidftp.top');
+
+    const withCustomPublicOrigin = await callApi('/api/docs', {
+      env: { PUBLIC_ORIGIN: 'https://custom.example.com/some/path' },
+    });
+    expect(withCustomPublicOrigin.json!.baseUrl).toBe('https://custom.example.com');
+  });
+
+  it('enforces HEAD/CORS parity, 404 before 400 on missing room, safe 500s, and delete failures', async () => {
+    const headHealth = await callApi('/api/health', { method: 'HEAD' });
+    expect(headHealth.res.status).toBe(200);
+    expect(headHealth.text).toBe('');
+    expect(headHealth.res.headers.get('access-control-allow-methods')).toContain('HEAD');
+
+    const missingVote = await callApi('/api/rooms/NOPE99/vote', {
+      method: 'POST',
+      body: {},
+    });
+    expect(missingVote.res.status).toBe(404);
+    expect(missingVote.json!.code).toBe('ROOM_NOT_FOUND');
+
+    // Unexpected storage failure returns sanitized 500 without leaking COS domain/details
+    activeStore.beforeGet = () => {
+      throw new Error('PagesBlob: COS returned 500: https://internal-secret.blob-nocache.edgeone.site');
+    };
+    const internalErr = await callApi('/api/rooms/ABC12/state');
+    expect(internalErr.res.status).toBe(500);
+    expect(internalErr.json!.code).toBe('INTERNAL_ERROR');
+    expect(internalErr.json!.error).toBe('服务器内部错误');
+    expect(internalErr.text).not.toContain('blob-nocache');
+
+    // Primary roomKey delete failure returns 500 rather than false 200 deleted:true
+    activeStore = new MockBlobStore();
+    const created = await callApi('/api/rooms', { method: 'POST', body: { host: 'H1' } });
+    const roomId = created.json!.roomId as string;
+    activeStore.beforeDelete = ({ key }) => {
+      if (key === `rooms/${roomId}.json`) {
+        throw new Error('Simulated COS delete failure');
+      }
+    };
+    const failedDel = await callApi(`/api/rooms/${roomId}`, { method: 'DELETE' });
+    expect(failedDel.res.status).toBe(500);
+    expect(failedDel.json!.error).toBe('服务器内部错误');
+  });
+});

@@ -265,14 +265,25 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
   try {
     const path = url.pathname;
 
-    if (request.method === 'GET' && path === '/api/health') {
-      return jsonResponse({
-        ok: true,
-        service: 'avalon-judge',
-        timestamp: Date.now(),
-        noLongConnections: true,
-        authRequired: false,
-      });
+    if (path === '/api/health') {
+      if (request.method === 'HEAD') {
+        return new Response(null, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            ...CORS_HEADERS,
+          },
+        });
+      }
+      if (request.method === 'GET') {
+        return jsonResponse({
+          ok: true,
+          service: 'avalon-judge',
+          timestamp: Date.now(),
+          noLongConnections: true,
+          authRequired: false,
+        });
+      }
     }
 
     if (request.method === 'GET' && path === '/api/docs') {

@@ -43,7 +43,7 @@ export const MAX_REGISTRY_ROOMS = 200;
 
 export const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+  'Access-Control-Allow-Methods': 'GET, HEAD, POST, DELETE, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type',
   'Access-Control-Max-Age': '86400',
   'Cache-Control': 'no-store',
@@ -75,7 +75,7 @@ export function errorResponse(err: unknown): Response {
     {
       ok: false,
       code: 'INTERNAL_ERROR',
-      error: err instanceof Error ? err.message : '服务器内部错误',
+      error: '服务器内部错误',
     },
     500
   );

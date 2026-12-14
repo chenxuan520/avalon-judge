@@ -1029,7 +1029,7 @@ var ROOM_TTL_MS = 24 * 60 * 60 * 1e3;
 var MAX_REGISTRY_ROOMS = 200;
 var CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, HEAD, POST, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type",
   "Access-Control-Max-Age": "86400",
   "Cache-Control": "no-store"
@@ -1059,7 +1059,7 @@ function errorResponse(err) {
     {
       ok: false,
       code: "INTERNAL_ERROR",
-      error: err instanceof Error ? err.message : "\u670D\u52A1\u5668\u5185\u90E8\u9519\u8BEF"
+      error: "\u670D\u52A1\u5668\u5185\u90E8\u9519\u8BEF"
     },
     500
   );
@@ -1325,6 +1325,11 @@ function applyRoomAction(state, action, body) {
 // src/edgeone-handler.ts
 var ROOM_PREFIX = "rooms/";
 var VOTE_PREFIX = "votes/";
+var BLOB_CONCURRENCY = 10;
+var FALLBACK_PUBLIC_ORIGIN = "https://avalon.androidftp.top";
+var VALID_HOST_PATTERN = /^[a-z0-9.-]+(:\d{1,5})?$/i;
+var textEncoder = new TextEncoder();
+var textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
 var roomQueues = /* @__PURE__ */ new Map();
 function getRoomStore() {
   return getStore({ name: "avalon-judge", consistency: "strong" });
@@ -1335,8 +1340,30 @@ function roomKey(roomId) {
 function votePrefix(roomId, epoch) {
   return `${VOTE_PREFIX}${roomId}/${epoch}/`;
 }
+function encodePlayerKey(name) {
+  const bytes = textEncoder.encode(name);
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+function decodePlayerKey(hex) {
+  if (!/^[0-9a-f]+$/i.test(hex) || hex.length % 2 !== 0) {
+    return null;
+  }
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  try {
+    return textDecoder.decode(bytes);
+  } catch {
+    return null;
+  }
+}
 function ballotKey(roomId, epoch, playerName) {
-  return `${votePrefix(roomId, epoch)}${encodeURIComponent(playerName)}.json`;
+  return `${votePrefix(roomId, epoch)}${encodePlayerKey(playerName)}.json`;
 }
 function getVoteEpoch(state) {
   if (state.phase !== "team_vote" && state.phase !== "quest_vote") {
@@ -1355,38 +1382,39 @@ function normalizeApiPath(pathname) {
 function isInternalGatewayHost(host) {
   return /(^|\.)qcloudteo\.com(:\d+)?$/i.test(host);
 }
+function isLocalHost(host) {
+  return /^(localhost|127\.0\.0\.1)(:\d{1,5})?$/i.test(host);
+}
+function formatOriginFromHost(host) {
+  const clean = host.trim();
+  if (!clean || !VALID_HOST_PATTERN.test(clean) || isInternalGatewayHost(clean)) {
+    return null;
+  }
+  return `${isLocalHost(clean) ? "http" : "https"}://${clean}`;
+}
 function resolvePublicOrigin(request, url, env) {
-  const configured = env?.PUBLIC_ORIGIN?.trim().replace(/\/+$/, "");
+  const configured = env?.PUBLIC_ORIGIN?.trim();
   if (configured) {
-    return configured;
-  }
-  const rawProto = request.headers.get("x-forwarded-proto");
-  const forwardedProto = rawProto ? rawProto.split(",")[0].trim() : "";
-  for (const headerName of ["x-forwarded-host", "x-original-host", "x-eo-host", "host"]) {
-    const rawHost = request.headers.get(headerName);
-    if (!rawHost) continue;
-    const host = rawHost.split(",")[0].trim();
-    if (host && !isInternalGatewayHost(host)) {
-      const isLocal = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(host);
-      const proto = forwardedProto || (isLocal ? "http" : "https");
-      return `${proto}://${host}`;
-    }
-  }
-  for (const headerName of ["origin", "referer"]) {
-    const rawUrl = request.headers.get(headerName);
-    if (!rawUrl) continue;
     try {
-      const parsed = new URL(rawUrl);
-      if (parsed.host && !isInternalGatewayHost(parsed.host)) {
+      const parsed = new URL(configured);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
         return parsed.origin;
       }
     } catch {
     }
   }
-  if (url.host && !isInternalGatewayHost(url.host)) {
-    return url.origin;
+  const eoPagesHost = request.headers.get("eo-pages-host");
+  if (eoPagesHost) {
+    const origin = formatOriginFromHost(eoPagesHost.split(",")[0]);
+    if (origin) {
+      return origin;
+    }
   }
-  return "https://avalon.androidftp.top";
+  const urlOrigin = formatOriginFromHost(url.host);
+  if (urlOrigin) {
+    return urlOrigin;
+  }
+  return FALLBACK_PUBLIC_ORIGIN;
 }
 function runRoomSerialized(roomId, fn) {
   const prev = roomQueues.get(roomId) ?? Promise.resolve();
@@ -1403,10 +1431,58 @@ function runRoomSerialized(roomId, fn) {
   });
   return next;
 }
+async function mapWithConcurrency(items, limit, fn) {
+  if (items.length === 0) return [];
+  const results = new Array(items.length);
+  let cursor = 0;
+  const workerCount = Math.min(limit, items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < items.length) {
+        const index = cursor;
+        cursor += 1;
+        results[index] = await fn(items[index]);
+      }
+    })
+  );
+  return results;
+}
+function isPlainObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function isValidRoomState(value) {
+  if (!isPlainObject(value)) return false;
+  return typeof value.roomId === "string" && value.roomId.length > 0 && typeof value.phase === "string" && typeof value.createdAt === "number" && Number.isFinite(value.createdAt) && typeof value.updatedAt === "number" && Number.isFinite(value.updatedAt) && typeof value.version === "number" && Number.isFinite(value.version) && Array.isArray(value.players) && Array.isArray(value.questHistory) && Array.isArray(value.proposalHistory) && Array.isArray(value.events) && isPlainObject(value.teamVotes) && isPlainObject(value.questVotes);
+}
+function isValidBallotRecord(value) {
+  return isPlainObject(value) && typeof value.player === "string" && typeof value.value === "boolean";
+}
+async function readJsonBlob(store, key, guard) {
+  const text = await store.get(key, { type: "text" });
+  if (text === null) {
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    console.error(`Malformed JSON in blob ${key}:`, err);
+    return null;
+  }
+  if (!guard(parsed)) {
+    console.error(`Unexpected shape in blob ${key}`);
+    return null;
+  }
+  return parsed;
+}
 async function purgeVoteBlobs(store, roomId) {
   try {
     const { blobs } = await store.list({ prefix: `${VOTE_PREFIX}${roomId}/` });
-    await Promise.all(blobs.map((b) => store.delete(b.key).catch(() => void 0)));
+    await mapWithConcurrency(
+      blobs,
+      BLOB_CONCURRENCY,
+      (b) => store.delete(b.key).catch(() => void 0)
+    );
   } catch {
   }
 }
@@ -1417,7 +1493,7 @@ async function purgeRoomBlobs(store, roomId) {
   ]);
 }
 async function loadRawRoom(store, roomId) {
-  const state = await store.get(roomKey(roomId), { type: "json" });
+  const state = await readJsonBlob(store, roomKey(roomId), isValidRoomState);
   if (!state) {
     return void 0;
   }
@@ -1432,11 +1508,7 @@ function decodeBallotPlayer(key, prefix) {
     return null;
   }
   const encoded = key.slice(prefix.length, -5);
-  try {
-    return decodeURIComponent(encoded);
-  } catch {
-    return null;
-  }
+  return decodePlayerKey(encoded);
 }
 async function hydrateVotes(store, state, depth = 0) {
   const epoch = getVoteEpoch(state);
@@ -1457,14 +1529,21 @@ async function hydrateVotes(store, state, depth = 0) {
   if (missingKeys.length === 0) {
     return state;
   }
-  const rawBallots = await Promise.all(
-    missingKeys.map((key) => store.get(key, { type: "json" }))
-  );
+  const rawBallots = await mapWithConcurrency(missingKeys, BLOB_CONCURRENCY, async (key) => {
+    try {
+      return await readJsonBlob(store, key, isValidBallotRecord);
+    } catch (err) {
+      console.error(`Failed to read ballot blob ${key}:`, err);
+      return null;
+    }
+  });
   const seatOrder = /* @__PURE__ */ new Map();
   state.players.forEach((p, idx) => seatOrder.set(p.name, idx));
-  const validBallots = rawBallots.filter(
-    (b) => Boolean(b && typeof b.player === "string" && typeof b.value === "boolean")
-  ).sort((a, b) => (seatOrder.get(a.player) ?? 999) - (seatOrder.get(b.player) ?? 999));
+  const validBallots = rawBallots.filter((b) => b !== null).sort((a, b) => {
+    const timeDiff = (typeof a.ts === "number" ? a.ts : 0) - (typeof b.ts === "number" ? b.ts : 0);
+    if (timeDiff !== 0) return timeDiff;
+    return (seatOrder.get(a.player) ?? 999) - (seatOrder.get(b.player) ?? 999);
+  });
   if (validBallots.length === 0) {
     return state;
   }
@@ -1495,24 +1574,17 @@ async function hydrateVotes(store, state, depth = 0) {
   if (!replayed) {
     return state;
   }
-  if (depth < 3) {
-    const latest = await loadRawRoom(store, merged.roomId);
-    if (latest && latest.createdAt === state.createdAt) {
-      const latestSeq = latest.events[latest.events.length - 1]?.seq ?? 0;
-      const startSeq = state.events[state.events.length - 1]?.seq ?? 0;
-      if (latestSeq > startSeq || latest.phase !== state.phase) {
-        return hydrateVotes(store, latest, depth + 1);
-      }
-      const latestCount = Object.keys(
-        latest.phase === "team_vote" ? latest.teamVotes : latest.questVotes
-      ).length;
-      const mergedCount = Object.keys(
-        merged.phase === "team_vote" ? merged.teamVotes : merged.questVotes
-      ).length;
-      if (merged.phase === latest.phase && latestCount > mergedCount) {
-        return hydrateVotes(store, latest, depth + 1);
-      }
-    }
+  const latest = await loadRawRoom(store, merged.roomId);
+  if (!latest) {
+    return void 0;
+  }
+  if (latest.createdAt !== state.createdAt) {
+    return depth < 3 ? hydrateVotes(store, latest, depth + 1) : latest;
+  }
+  const latestSeq = latest.events[latest.events.length - 1]?.seq ?? 0;
+  const startSeq = state.events[state.events.length - 1]?.seq ?? 0;
+  if (latest.phase !== state.phase || latestSeq > startSeq || latest.version !== state.version) {
+    return depth < 3 ? hydrateVotes(store, latest, depth + 1) : latest;
   }
   await store.setJSON(roomKey(merged.roomId), merged);
   return merged;
@@ -1534,13 +1606,19 @@ async function requireRoom(store, roomId) {
 async function handleListRooms(store) {
   const now = Date.now();
   const { blobs } = await store.list({ prefix: ROOM_PREFIX });
-  const rawRooms = await Promise.all(
-    blobs.filter((b) => b.key.endsWith(".json")).map((b) => store.get(b.key, { type: "json" }))
-  );
+  const roomBlobs = blobs.filter((b) => b.key.endsWith(".json"));
+  const rawRooms = await mapWithConcurrency(roomBlobs, BLOB_CONCURRENCY, async (b) => {
+    try {
+      return await readJsonBlob(store, b.key, isValidRoomState);
+    } catch (err) {
+      console.error(`Failed to read room blob ${b.key}:`, err);
+      return null;
+    }
+  });
   const expiredIds = [];
   const active = [];
   for (const room of rawRooms) {
-    if (!room || !room.roomId) continue;
+    if (!room) continue;
     if (now - room.updatedAt > ROOM_TTL_MS) {
       expiredIds.push(room.roomId);
     } else {
@@ -1548,7 +1626,7 @@ async function handleListRooms(store) {
     }
   }
   if (expiredIds.length > 0) {
-    await Promise.all(expiredIds.map((id) => purgeRoomBlobs(store, id)));
+    await mapWithConcurrency(expiredIds, BLOB_CONCURRENCY, (id) => purgeRoomBlobs(store, id));
   }
   active.sort((a, b) => b.updatedAt - a.updatedAt);
   if (active.length > MAX_REGISTRY_ROOMS) {
@@ -1608,7 +1686,8 @@ async function handleCreateRoom(store, request) {
 async function handleDeleteRoom(store, roomId) {
   return runRoomSerialized(roomId, async () => {
     const existing = await loadRawRoom(store, roomId);
-    await purgeRoomBlobs(store, roomId);
+    await store.delete(roomKey(roomId));
+    await purgeVoteBlobs(store, roomId);
     if (!existing) {
       throw new AvalonError(404, "ROOM_NOT_FOUND", "\u623F\u95F4\u4E0D\u5B58\u5728\u6216\u5DF2\u88AB\u5220\u9664");
     }
@@ -1620,11 +1699,11 @@ async function handleDeleteRoom(store, roomId) {
   });
 }
 async function handleConcurrentVote(store, roomId, action, request) {
-  const body = await readJsonBody(request);
-  const voteBool = action === "vote" ? parseTeamVote(body) : parseQuestVote(body);
-  const cleanPlayer = normalizePlayerName(body.player);
   return runRoomSerialized(roomId, async () => {
     const current = await requireRoom(store, roomId);
+    const body = await readJsonBody(request);
+    const voteBool = action === "vote" ? parseTeamVote(body) : parseQuestVote(body);
+    const cleanPlayer = normalizePlayerName(body.player);
     const probe = structuredClone(current);
     if (action === "vote") {
       submitTeamVote(probe, cleanPlayer, voteBool);
@@ -1635,13 +1714,18 @@ async function handleConcurrentVote(store, roomId, action, request) {
     if (!epoch) {
       throw new AvalonError(409, "INVALID_PHASE", "\u5F53\u524D\u9636\u6BB5\u65E0\u6CD5\u63D0\u4EA4\u6295\u7968");
     }
+    const key = ballotKey(roomId, epoch, cleanPlayer);
     const record = {
       player: cleanPlayer,
       value: voteBool,
       ts: Date.now()
     };
-    await store.setJSON(ballotKey(roomId, epoch, cleanPlayer), record);
-    const updated = await loadRoom(store, roomId) ?? probe;
+    await store.setJSON(key, record);
+    const updated = await loadRoom(store, roomId);
+    if (!updated) {
+      await store.delete(key).catch(() => void 0);
+      throw new AvalonError(404, "ROOM_NOT_FOUND", "\u623F\u95F4\u4E0D\u5B58\u5728\u6216\u5DF2\u8FC7\u671F");
+    }
     return jsonResponse({
       ok: true,
       state: buildPublicView(updated, cleanPlayer)
@@ -1649,10 +1733,10 @@ async function handleConcurrentVote(store, roomId, action, request) {
   });
 }
 async function handleStandardAction(store, roomId, action, request) {
-  const body = await readJsonBody(request);
   return runRoomSerialized(roomId, async () => {
     const current = await requireRoom(store, roomId);
     const state = structuredClone(current);
+    const body = await readJsonBody(request);
     const { viewer } = applyRoomAction(state, action, body);
     await store.setJSON(roomKey(roomId), state);
     if (action === "reset") {
@@ -1717,21 +1801,25 @@ async function onRequest(context) {
         if (request.method !== "GET") {
           throw new AvalonError(405, "METHOD_NOT_ALLOWED", "\u4E0D\u652F\u6301\u7684 HTTP \u65B9\u6CD5");
         }
-        const state = await requireRoom(store, roomId);
-        const player = url.searchParams.get("player") ?? void 0;
-        return jsonResponse({
-          ok: true,
-          state: buildPublicView(state, player)
+        return await runRoomSerialized(roomId, async () => {
+          const state = await requireRoom(store, roomId);
+          const player = url.searchParams.get("player") ?? void 0;
+          return jsonResponse({
+            ok: true,
+            state: buildPublicView(state, player)
+          });
         });
       }
       if (action === "judge") {
         if (request.method !== "GET") {
           throw new AvalonError(405, "METHOD_NOT_ALLOWED", "\u4E0D\u652F\u6301\u7684 HTTP \u65B9\u6CD5");
         }
-        const state = await requireRoom(store, roomId);
-        return jsonResponse({
-          ok: true,
-          state: buildJudgeView(state)
+        return await runRoomSerialized(roomId, async () => {
+          const state = await requireRoom(store, roomId);
+          return jsonResponse({
+            ok: true,
+            state: buildJudgeView(state)
+          });
         });
       }
       if (action === "delete") {

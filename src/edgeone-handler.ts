@@ -44,6 +44,12 @@ type BlobStore = ReturnType<typeof getRoomStore>;
 
 const ROOM_PREFIX = 'rooms/';
 const VOTE_PREFIX = 'votes/';
+const BLOB_CONCURRENCY = 10;
+const FALLBACK_PUBLIC_ORIGIN = 'https://avalon.androidftp.top';
+const VALID_HOST_PATTERN = /^[a-z0-9.-]+(:\d{1,5})?$/i;
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
 
 const roomQueues = new Map<string, Promise<void>>();
 
@@ -62,8 +68,36 @@ function votePrefix(roomId: string, epoch: string): string {
   return `${VOTE_PREFIX}${roomId}/${epoch}/`;
 }
 
+/**
+ * Encode player names as lowercase UTF-8 hex so `@edgeone/pages-blob` never
+ * decodes `%` sequences or splits `/` when constructing COS keys.
+ */
+function encodePlayerKey(name: string): string {
+  const bytes = textEncoder.encode(name);
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+function decodePlayerKey(hex: string): string | null {
+  if (!/^[0-9a-f]+$/i.test(hex) || hex.length % 2 !== 0) {
+    return null;
+  }
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  try {
+    return textDecoder.decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
 function ballotKey(roomId: string, epoch: string, playerName: string): string {
-  return `${votePrefix(roomId, epoch)}${encodeURIComponent(playerName)}.json`;
+  return `${votePrefix(roomId, epoch)}${encodePlayerKey(playerName)}.json`;
 }
 
 function getVoteEpoch(state: RoomState): string | null {
@@ -86,44 +120,45 @@ function isInternalGatewayHost(host: string): boolean {
   return /(^|\.)qcloudteo\.com(:\d+)?$/i.test(host);
 }
 
+function isLocalHost(host: string): boolean {
+  return /^(localhost|127\.0\.0\.1)(:\d{1,5})?$/i.test(host);
+}
+
+function formatOriginFromHost(host: string): string | null {
+  const clean = host.trim();
+  if (!clean || !VALID_HOST_PATTERN.test(clean) || isInternalGatewayHost(clean)) {
+    return null;
+  }
+  return `${isLocalHost(clean) ? 'http' : 'https'}://${clean}`;
+}
+
 function resolvePublicOrigin(request: Request, url: URL, env?: Record<string, string>): string {
-  const configured = env?.PUBLIC_ORIGIN?.trim().replace(/\/+$/, '');
+  const configured = env?.PUBLIC_ORIGIN?.trim();
   if (configured) {
-    return configured;
-  }
-
-  const rawProto = request.headers.get('x-forwarded-proto');
-  const forwardedProto = rawProto ? rawProto.split(',')[0].trim() : '';
-
-  for (const headerName of ['x-forwarded-host', 'x-original-host', 'x-eo-host', 'host']) {
-    const rawHost = request.headers.get(headerName);
-    if (!rawHost) continue;
-    const host = rawHost.split(',')[0].trim();
-    if (host && !isInternalGatewayHost(host)) {
-      const isLocal = /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(host);
-      const proto = forwardedProto || (isLocal ? 'http' : 'https');
-      return `${proto}://${host}`;
-    }
-  }
-
-  for (const headerName of ['origin', 'referer']) {
-    const rawUrl = request.headers.get(headerName);
-    if (!rawUrl) continue;
     try {
-      const parsed = new URL(rawUrl);
-      if (parsed.host && !isInternalGatewayHost(parsed.host)) {
+      const parsed = new URL(configured);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
         return parsed.origin;
       }
     } catch {
-      // Ignore malformed origin/referer headers
+      // Ignore invalid PUBLIC_ORIGIN configuration
     }
   }
 
-  if (url.host && !isInternalGatewayHost(url.host)) {
-    return url.origin;
+  const eoPagesHost = request.headers.get('eo-pages-host');
+  if (eoPagesHost) {
+    const origin = formatOriginFromHost(eoPagesHost.split(',')[0]);
+    if (origin) {
+      return origin;
+    }
   }
 
-  return 'https://avalon.androidftp.top';
+  const urlOrigin = formatOriginFromHost(url.host);
+  if (urlOrigin) {
+    return urlOrigin;
+  }
+
+  return FALLBACK_PUBLIC_ORIGIN;
 }
 
 function runRoomSerialized<T>(roomId: string, fn: () => Promise<T>): Promise<T> {
@@ -142,10 +177,90 @@ function runRoomSerialized<T>(roomId: string, fn: () => Promise<T>): Promise<T> 
   return next;
 }
 
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workerCount = Math.min(limit, items.length);
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < items.length) {
+        const index = cursor;
+        cursor += 1;
+        results[index] = await fn(items[index]);
+      }
+    })
+  );
+  return results;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isValidRoomState(value: unknown): value is RoomState {
+  if (!isPlainObject(value)) return false;
+  return (
+    typeof value.roomId === 'string' &&
+    value.roomId.length > 0 &&
+    typeof value.phase === 'string' &&
+    typeof value.createdAt === 'number' &&
+    Number.isFinite(value.createdAt) &&
+    typeof value.updatedAt === 'number' &&
+    Number.isFinite(value.updatedAt) &&
+    typeof value.version === 'number' &&
+    Number.isFinite(value.version) &&
+    Array.isArray(value.players) &&
+    Array.isArray(value.questHistory) &&
+    Array.isArray(value.proposalHistory) &&
+    Array.isArray(value.events) &&
+    isPlainObject(value.teamVotes) &&
+    isPlainObject(value.questVotes)
+  );
+}
+
+function isValidBallotRecord(value: unknown): value is BallotRecord {
+  return (
+    isPlainObject(value) &&
+    typeof value.player === 'string' &&
+    typeof value.value === 'boolean'
+  );
+}
+
+async function readJsonBlob<T>(
+  store: BlobStore,
+  key: string,
+  guard: (value: unknown) => value is T
+): Promise<T | null> {
+  const text = await store.get(key, { type: 'text' });
+  if (text === null) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    console.error(`Malformed JSON in blob ${key}:`, err);
+    return null;
+  }
+  if (!guard(parsed)) {
+    console.error(`Unexpected shape in blob ${key}`);
+    return null;
+  }
+  return parsed;
+}
+
 async function purgeVoteBlobs(store: BlobStore, roomId: string): Promise<void> {
   try {
     const { blobs } = await store.list({ prefix: `${VOTE_PREFIX}${roomId}/` });
-    await Promise.all(blobs.map((b) => store.delete(b.key).catch(() => undefined)));
+    await mapWithConcurrency(blobs, BLOB_CONCURRENCY, (b) =>
+      store.delete(b.key).catch(() => undefined)
+    );
   } catch {
     // Best-effort cleanup of auxiliary vote blobs
   }
@@ -159,7 +274,7 @@ async function purgeRoomBlobs(store: BlobStore, roomId: string): Promise<void> {
 }
 
 async function loadRawRoom(store: BlobStore, roomId: string): Promise<RoomState | undefined> {
-  const state = (await store.get(roomKey(roomId), { type: 'json' })) as RoomState | null;
+  const state = await readJsonBlob(store, roomKey(roomId), isValidRoomState);
   if (!state) {
     return undefined;
   }
@@ -175,14 +290,14 @@ function decodeBallotPlayer(key: string, prefix: string): string | null {
     return null;
   }
   const encoded = key.slice(prefix.length, -5);
-  try {
-    return decodeURIComponent(encoded);
-  } catch {
-    return null;
-  }
+  return decodePlayerKey(encoded);
 }
 
-async function hydrateVotes(store: BlobStore, state: RoomState, depth = 0): Promise<RoomState> {
+async function hydrateVotes(
+  store: BlobStore,
+  state: RoomState,
+  depth = 0
+): Promise<RoomState | undefined> {
   const epoch = getVoteEpoch(state);
   if (!epoch) {
     return state;
@@ -205,19 +320,26 @@ async function hydrateVotes(store: BlobStore, state: RoomState, depth = 0): Prom
     return state;
   }
 
-  const rawBallots = await Promise.all(
-    missingKeys.map((key) => store.get(key, { type: 'json' }) as Promise<BallotRecord | null>)
-  );
+  const rawBallots = await mapWithConcurrency(missingKeys, BLOB_CONCURRENCY, async (key) => {
+    try {
+      return await readJsonBlob(store, key, isValidBallotRecord);
+    } catch (err) {
+      console.error(`Failed to read ballot blob ${key}:`, err);
+      return null;
+    }
+  });
 
   const seatOrder = new Map<string, number>();
   state.players.forEach((p, idx) => seatOrder.set(p.name, idx));
 
   const validBallots = rawBallots
-    .filter(
-      (b): b is BallotRecord =>
-        Boolean(b && typeof b.player === 'string' && typeof b.value === 'boolean')
-    )
-    .sort((a, b) => (seatOrder.get(a.player) ?? 999) - (seatOrder.get(b.player) ?? 999));
+    .filter((b): b is BallotRecord => b !== null)
+    .sort((a, b) => {
+      const timeDiff =
+        (typeof a.ts === 'number' ? a.ts : 0) - (typeof b.ts === 'number' ? b.ts : 0);
+      if (timeDiff !== 0) return timeDiff;
+      return (seatOrder.get(a.player) ?? 999) - (seatOrder.get(b.player) ?? 999);
+    });
 
   if (validBallots.length === 0) {
     return state;
@@ -254,24 +376,19 @@ async function hydrateVotes(store: BlobStore, state: RoomState, depth = 0): Prom
     return state;
   }
 
-  if (depth < 3) {
-    const latest = await loadRawRoom(store, merged.roomId);
-    if (latest && latest.createdAt === state.createdAt) {
-      const latestSeq = latest.events[latest.events.length - 1]?.seq ?? 0;
-      const startSeq = state.events[state.events.length - 1]?.seq ?? 0;
-      if (latestSeq > startSeq || latest.phase !== state.phase) {
-        return hydrateVotes(store, latest, depth + 1);
-      }
-      const latestCount = Object.keys(
-        latest.phase === 'team_vote' ? latest.teamVotes : latest.questVotes
-      ).length;
-      const mergedCount = Object.keys(
-        merged.phase === 'team_vote' ? merged.teamVotes : merged.questVotes
-      ).length;
-      if (merged.phase === latest.phase && latestCount > mergedCount) {
-        return hydrateVotes(store, latest, depth + 1);
-      }
-    }
+  // Unconditionally verify the primary room state has neither been deleted,
+  // recreated, nor advanced since our initial read before writing back.
+  const latest = await loadRawRoom(store, merged.roomId);
+  if (!latest) {
+    return undefined;
+  }
+  if (latest.createdAt !== state.createdAt) {
+    return depth < 3 ? hydrateVotes(store, latest, depth + 1) : latest;
+  }
+  const latestSeq = latest.events[latest.events.length - 1]?.seq ?? 0;
+  const startSeq = state.events[state.events.length - 1]?.seq ?? 0;
+  if (latest.phase !== state.phase || latestSeq > startSeq || latest.version !== state.version) {
+    return depth < 3 ? hydrateVotes(store, latest, depth + 1) : latest;
   }
 
   await store.setJSON(roomKey(merged.roomId), merged);
@@ -297,17 +414,21 @@ async function requireRoom(store: BlobStore, roomId: string): Promise<RoomState>
 async function handleListRooms(store: BlobStore): Promise<Response> {
   const now = Date.now();
   const { blobs } = await store.list({ prefix: ROOM_PREFIX });
-  const rawRooms = await Promise.all(
-    blobs
-      .filter((b) => b.key.endsWith('.json'))
-      .map((b) => store.get(b.key, { type: 'json' }) as Promise<RoomState | null>)
-  );
+  const roomBlobs = blobs.filter((b) => b.key.endsWith('.json'));
+  const rawRooms = await mapWithConcurrency(roomBlobs, BLOB_CONCURRENCY, async (b) => {
+    try {
+      return await readJsonBlob(store, b.key, isValidRoomState);
+    } catch (err) {
+      console.error(`Failed to read room blob ${b.key}:`, err);
+      return null;
+    }
+  });
 
   const expiredIds: string[] = [];
   const active: RoomSummary[] = [];
 
   for (const room of rawRooms) {
-    if (!room || !room.roomId) continue;
+    if (!room) continue;
     if (now - room.updatedAt > ROOM_TTL_MS) {
       expiredIds.push(room.roomId);
     } else {
@@ -316,7 +437,7 @@ async function handleListRooms(store: BlobStore): Promise<Response> {
   }
 
   if (expiredIds.length > 0) {
-    await Promise.all(expiredIds.map((id) => purgeRoomBlobs(store, id)));
+    await mapWithConcurrency(expiredIds, BLOB_CONCURRENCY, (id) => purgeRoomBlobs(store, id));
   }
 
   active.sort((a, b) => b.updatedAt - a.updatedAt);
@@ -384,7 +505,9 @@ async function handleCreateRoom(store: BlobStore, request: Request): Promise<Res
 async function handleDeleteRoom(store: BlobStore, roomId: string): Promise<Response> {
   return runRoomSerialized(roomId, async () => {
     const existing = await loadRawRoom(store, roomId);
-    await purgeRoomBlobs(store, roomId);
+    // Do not swallow primary roomKey delete errors so callers do not get false 200 OK
+    await store.delete(roomKey(roomId));
+    await purgeVoteBlobs(store, roomId);
     if (!existing) {
       throw new AvalonError(404, 'ROOM_NOT_FOUND', '房间不存在或已被删除');
     }
@@ -402,12 +525,11 @@ async function handleConcurrentVote(
   action: 'vote' | 'quest',
   request: Request
 ): Promise<Response> {
-  const body = await readJsonBody(request);
-  const voteBool = action === 'vote' ? parseTeamVote(body) : parseQuestVote(body);
-  const cleanPlayer = normalizePlayerName(body.player);
-
   return runRoomSerialized(roomId, async () => {
     const current = await requireRoom(store, roomId);
+    const body = await readJsonBody(request);
+    const voteBool = action === 'vote' ? parseTeamVote(body) : parseQuestVote(body);
+    const cleanPlayer = normalizePlayerName(body.player);
     const probe = structuredClone(current);
 
     if (action === 'vote') {
@@ -421,14 +543,19 @@ async function handleConcurrentVote(
       throw new AvalonError(409, 'INVALID_PHASE', '当前阶段无法提交投票');
     }
 
+    const key = ballotKey(roomId, epoch, cleanPlayer);
     const record: BallotRecord = {
       player: cleanPlayer,
       value: voteBool,
       ts: Date.now(),
     };
-    await store.setJSON(ballotKey(roomId, epoch, cleanPlayer), record);
+    await store.setJSON(key, record);
 
-    const updated = (await loadRoom(store, roomId)) ?? probe;
+    const updated = await loadRoom(store, roomId);
+    if (!updated) {
+      await store.delete(key).catch(() => undefined);
+      throw new AvalonError(404, 'ROOM_NOT_FOUND', '房间不存在或已过期');
+    }
     return jsonResponse({
       ok: true,
       state: buildPublicView(updated, cleanPlayer),
@@ -442,10 +569,10 @@ async function handleStandardAction(
   action: string,
   request: Request
 ): Promise<Response> {
-  const body = await readJsonBody(request);
   return runRoomSerialized(roomId, async () => {
     const current = await requireRoom(store, roomId);
     const state = structuredClone(current);
+    const body = await readJsonBody(request);
     const { viewer } = applyRoomAction(state, action, body);
     await store.setJSON(roomKey(roomId), state);
     if (action === 'reset') {
@@ -522,11 +649,13 @@ export async function onRequest(context: EdgeOneContext): Promise<Response> {
         if (request.method !== 'GET') {
           throw new AvalonError(405, 'METHOD_NOT_ALLOWED', '不支持的 HTTP 方法');
         }
-        const state = await requireRoom(store, roomId);
-        const player = url.searchParams.get('player') ?? undefined;
-        return jsonResponse({
-          ok: true,
-          state: buildPublicView(state, player),
+        return await runRoomSerialized(roomId, async () => {
+          const state = await requireRoom(store, roomId);
+          const player = url.searchParams.get('player') ?? undefined;
+          return jsonResponse({
+            ok: true,
+            state: buildPublicView(state, player),
+          });
         });
       }
 
@@ -534,10 +663,12 @@ export async function onRequest(context: EdgeOneContext): Promise<Response> {
         if (request.method !== 'GET') {
           throw new AvalonError(405, 'METHOD_NOT_ALLOWED', '不支持的 HTTP 方法');
         }
-        const state = await requireRoom(store, roomId);
-        return jsonResponse({
-          ok: true,
-          state: buildJudgeView(state),
+        return await runRoomSerialized(roomId, async () => {
+          const state = await requireRoom(store, roomId);
+          return jsonResponse({
+            ok: true,
+            state: buildJudgeView(state),
+          });
         });
       }
 
