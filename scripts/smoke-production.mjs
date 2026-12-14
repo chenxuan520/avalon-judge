@@ -82,6 +82,18 @@ async function main() {
     assert(joined.status === 200 && joined.json?.ok === true, `Join ${name} failed`);
   }
 
+  // 3b. Unique-nickname enforcement (409 DUPLICATE_PLAYER_NAME)
+  for (const dup of ['玩家1', '玩家１']) {
+    const dupRes = await req(`/api/rooms/${roomId}/join`, {
+      method: 'POST',
+      body: { player: dup },
+    });
+    assert(
+      dupRes.status === 409 && dupRes.json?.code === 'DUPLICATE_PLAYER_NAME',
+      `Duplicate "${dup}" expected 409 DUPLICATE_PLAYER_NAME, got ${dupRes.status}`
+    );
+  }
+
   // 4. Room registry check
   const roomsList = await req('/api/rooms');
   assert(roomsList.status === 200 && roomsList.json?.ok === true, 'GET /api/rooms failed');
@@ -126,13 +138,25 @@ async function main() {
   });
   assert(prop1.status === 200 && prop1.json.state.phase === 'team_vote', 'Propose 1 failed');
 
-  for (const p of state.players) {
+  for (let i = 0; i < state.players.length; i++) {
+    const p = state.players[i];
     const voteRes = await req(`/api/rooms/${roomId}/vote`, {
       method: 'POST',
       body: { player: p.name, approve: false },
     });
     assert(voteRes.status === 200, `Vote reject failed for ${p.name}`);
     state = voteRes.json.state;
+    if (i === 0) {
+      assert(state.phase === 'team_vote', 'Expected team_vote while 4 players still pending');
+      assert(state.proposalHistory.length === 0, 'Must not reveal proposalHistory before all vote');
+      assert(state.privateView?.myTeamVote === false, 'Voter should see own locked vote');
+      const otherState = await req(
+        `/api/rooms/${roomId}/state?player=${encodeURIComponent(state.players[1].name)}`
+      );
+      assert(otherState.status === 200 && otherState.json?.state?.phase === 'team_vote', 'Other player expected team_vote');
+      assert(otherState.json.state.proposalHistory.length === 0, 'Other player must not see votes before all vote');
+      assert(otherState.json.state.privateView?.myTeamVote === null, 'Unvoted player should have myTeamVote === null');
+    }
   }
   assert(state.phase === 'team_select', 'Expected team_select after rejection');
   assert(state.rejectTrack === 1, `Expected rejectTrack 1, got ${state.rejectTrack}`);

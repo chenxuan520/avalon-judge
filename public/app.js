@@ -2,6 +2,73 @@
 
 const STORAGE_NICKNAME_KEY = 'avalon_judge_nickname';
 const STORAGE_AUTOREFRESH_KEY = 'avalon_judge_autorefresh';
+const SESSION_JOINED_ROOMS_KEY = 'avalon_judge_joined_rooms';
+
+function getJoinedRooms() {
+  try {
+    const raw = sessionStorage.getItem(SESSION_JOINED_ROOMS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function rememberJoinedRoom(roomId, playerName) {
+  const cleanRoom = String(roomId || '').trim().toUpperCase();
+  const cleanPlayer = String(playerName || '').trim();
+  if (!cleanRoom || !cleanPlayer) return;
+  try {
+    const map = getJoinedRooms();
+    map[cleanRoom] = cleanPlayer;
+    sessionStorage.setItem(SESSION_JOINED_ROOMS_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota / disabled errors
+  }
+}
+
+function forgetJoinedRoom(roomId) {
+  const cleanRoom = String(roomId || '').trim().toUpperCase();
+  if (!cleanRoom) return;
+  try {
+    const map = getJoinedRooms();
+    if (Object.prototype.hasOwnProperty.call(map, cleanRoom)) {
+      delete map[cleanRoom];
+      sessionStorage.setItem(SESSION_JOINED_ROOMS_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function normalizePlayerKey(name) {
+  return String(name ?? '')
+    .normalize('NFKC')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+function findPlayerByKey(players, candidate) {
+  const key = normalizePlayerKey(candidate);
+  if (!key || !Array.isArray(players)) return null;
+  return players.find((p) => normalizePlayerKey(p.name) === key) || null;
+}
+
+function suggestUniqueNickname(players, prefix = '玩家') {
+  const taken = new Set((players || []).map((p) => normalizePlayerKey(p.name)));
+  let idx = 1;
+  while (idx <= 50) {
+    const candidate = `${prefix}${idx}`;
+    if (!taken.has(normalizePlayerKey(candidate))) {
+      return candidate;
+    }
+    idx += 1;
+  }
+  return `玩家_${Date.now().toString(36).slice(-4)}`;
+}
 
 const ROLE_IMAGE_MAP = {
   merlin: '/roles/merlin.webp',
@@ -27,16 +94,19 @@ const appState = {
   showIdentity: false,
   selectedTeam: [],
   selectedTarget: '',
-  activeTab: 'events',
+  activeTab: 'proposals',
   autoRefresh: localStorage.getItem(STORAGE_AUTOREFRESH_KEY) !== 'false',
   pollTimer: null,
   isFetching: false,
   isSubmitting: false,
   latestStateSeq: 0,
   judgeConfirmed: false,
+  nameConflictNotice: '',
+  suggestedSeatName: '',
 };
 
 const el = {
+  appShell: document.querySelector('.app-shell'),
   toastBanner: document.getElementById('toastBanner'),
   homeView: document.getElementById('homeView'),
   roomView: document.getElementById('roomView'),
@@ -51,10 +121,13 @@ const el = {
   roomCodeText: document.getElementById('roomCodeText'),
   phaseBadge: document.getElementById('phaseBadge'),
   playerCountBadge: document.getElementById('playerCountBadge'),
+  currentPlayerBadge: document.getElementById('currentPlayerBadge'),
   copyInviteBtn: document.getElementById('copyInviteBtn'),
   perspectiveSelect: document.getElementById('perspectiveSelect'),
+  roomMoreMenu: document.getElementById('roomMoreMenu'),
   autoRefreshToggle: document.getElementById('autoRefreshToggle'),
   manualRefreshBtn: document.getElementById('manualRefreshBtn'),
+  openRulesInRoomBtn: document.getElementById('openRulesInRoomBtn'),
   openJudgeBtn: document.getElementById('openJudgeBtn'),
   deleteCurrentRoomBtn: document.getElementById('deleteCurrentRoomBtn'),
   backHomeBtn: document.getElementById('backHomeBtn'),
@@ -65,6 +138,8 @@ const el = {
   rejectTrackText: document.getElementById('rejectTrackText'),
   questTrack: document.getElementById('questTrack'),
 
+  identityHeadBar: document.getElementById('identityHeadBar'),
+  identitySummary: document.getElementById('identitySummary'),
   toggleIdentityBtn: document.getElementById('toggleIdentityBtn'),
   identityBody: document.getElementById('identityBody'),
   actionTitle: document.getElementById('actionTitle'),
@@ -158,9 +233,13 @@ function setHomeNickname(name) {
 }
 
 function setActivePerspective(name) {
-  const clean = String(name || '').trim();
-  if (!clean) return;
-  appState.playerName = clean;
+  appState.playerName = String(name || '').trim();
+}
+
+function buildStateUrl(roomId, playerName) {
+  const cleanPlayer = String(playerName || '').trim();
+  const qs = cleanPlayer ? `?player=${encodeURIComponent(cleanPlayer)}` : '';
+  return `/api/rooms/${encodeURIComponent(roomId)}/state${qs}`;
 }
 
 function startPolling() {
@@ -229,6 +308,7 @@ async function deleteRoom(roomId, fromRoomView = false) {
   }
   try {
     await apiFetch(`/api/rooms/${encodeURIComponent(cleanRoom)}`, { method: 'DELETE' });
+    forgetJoinedRoom(cleanRoom);
     showToast(`房间 ${cleanRoom} 已删除`, 'success');
     if (fromRoomView || appState.roomId === cleanRoom) {
       leaveToHome();
@@ -240,52 +320,163 @@ async function deleteRoom(roomId, fromRoomView = false) {
   }
 }
 
-async function enterRoom(roomId, joinIfLobby = false) {
+async function enterRoom(roomId, rawOptions = {}) {
   const cleanRoom = String(roomId || '').trim().toUpperCase();
   if (!cleanRoom) {
     showToast('请输入房间号', 'error');
     return;
   }
-  const nickname = el.nicknameInput.value.trim() || appState.homeNickname || '玩家1';
-  if (joinIfLobby) {
-    setHomeNickname(nickname);
-  } else {
-    appState.homeNickname = nickname;
-    setActivePerspective(nickname);
-  }
+  const opts = typeof rawOptions === 'boolean' ? { autoJoin: rawOptions } : rawOptions || {};
+  const {
+    autoJoin = false,
+    blockOnConflict = false,
+    fromInvite = false,
+    fromRoomList = false,
+  } = opts;
 
+  const ownedName = getJoinedRooms()[cleanRoom] || '';
+  const rawInputNickname = el.nicknameInput.value.trim();
+  const hasExplicitIdentity =
+    Boolean(localStorage.getItem(STORAGE_NICKNAME_KEY)) ||
+    Boolean(rawInputNickname && rawInputNickname !== '玩家1');
+  const nickname = rawInputNickname || appState.homeNickname || '玩家1';
+  const initialQueryPlayer =
+    ownedName || (!fromInvite && !fromRoomList && hasExplicitIdentity ? nickname : '');
   const enterSeq = ++appState.latestStateSeq;
 
   try {
-    let data = await apiFetch(
-      `/api/rooms/${encodeURIComponent(cleanRoom)}/state?player=${encodeURIComponent(appState.playerName)}`
-    );
-    if (
-      joinIfLobby &&
-      data.state.phase === 'lobby' &&
-      !data.state.players.some((p) => p.name === appState.playerName) &&
-      data.state.playerCount < 10
-    ) {
-      data = await apiFetch(`/api/rooms/${encodeURIComponent(cleanRoom)}/join`, {
-        method: 'POST',
-        body: { player: appState.playerName },
-      });
+    let data = await apiFetch(buildStateUrl(cleanRoom, initialQueryPlayer));
+    if (enterSeq !== appState.latestStateSeq) return;
+
+    let targetPlayer = '';
+    let conflictNotice = '';
+    let suggestedName = '';
+
+    if (data.state.phase === 'lobby') {
+      const ownedPlayer = ownedName ? findPlayerByKey(data.state.players, ownedName) : null;
+      if (ownedPlayer) {
+        targetPlayer = ownedPlayer.name;
+        rememberJoinedRoom(cleanRoom, ownedPlayer.name);
+      } else {
+        if (ownedName) forgetJoinedRoom(cleanRoom);
+
+        if (autoJoin && blockOnConflict) {
+          try {
+            data = await apiFetch(`/api/rooms/${encodeURIComponent(cleanRoom)}/join`, {
+              method: 'POST',
+              body: { player: nickname },
+            });
+          } catch (joinErr) {
+            if (enterSeq !== appState.latestStateSeq) return;
+            showToast(joinErr.message, 'error');
+            if (joinErr.code === 'DUPLICATE_PLAYER_NAME' && el.nicknameInput) {
+              el.nicknameInput.focus();
+              el.nicknameInput.select();
+            }
+            return;
+          }
+          if (enterSeq !== appState.latestStateSeq) return;
+          const canonicalName = findPlayerByKey(data.state.players, nickname)?.name || nickname;
+          setHomeNickname(canonicalName);
+          rememberJoinedRoom(cleanRoom, canonicalName);
+          targetPlayer = canonicalName;
+        } else if (autoJoin) {
+          const conflicting = findPlayerByKey(data.state.players, nickname);
+          if (conflicting) {
+            conflictNotice = `昵称「${nickname}」已被房间内玩家「${conflicting.name}」使用，请更换一个不同的昵称入座`;
+            suggestedName = suggestUniqueNickname(data.state.players);
+            showToast(conflictNotice, 'info');
+          } else if (data.state.playerCount >= 10) {
+            conflictNotice = '房间人数已满（10人），当前为旁观视角';
+            showToast(conflictNotice, 'info');
+          } else {
+            try {
+              data = await apiFetch(`/api/rooms/${encodeURIComponent(cleanRoom)}/join`, {
+                method: 'POST',
+                body: { player: nickname },
+              });
+              if (enterSeq !== appState.latestStateSeq) return;
+              const canonicalName = findPlayerByKey(data.state.players, nickname)?.name || nickname;
+              setHomeNickname(canonicalName);
+              rememberJoinedRoom(cleanRoom, canonicalName);
+              targetPlayer = canonicalName;
+            } catch (joinErr) {
+              if (enterSeq !== appState.latestStateSeq) return;
+              if (
+                joinErr.code === 'DUPLICATE_PLAYER_NAME' ||
+                joinErr.code === 'ROOM_FULL' ||
+                joinErr.code === 'GAME_ALREADY_STARTED'
+              ) {
+                data = await apiFetch(buildStateUrl(cleanRoom, ''));
+                if (enterSeq !== appState.latestStateSeq) return;
+                if (joinErr.code === 'ROOM_FULL') {
+                  conflictNotice = '房间人数已满（10人），当前为旁观视角';
+                } else if (joinErr.code === 'GAME_ALREADY_STARTED') {
+                  conflictNotice = '游戏已开始，当前为旁观视角';
+                } else {
+                  conflictNotice = `昵称「${nickname}」已被占用，请更换一个不同的昵称入座`;
+                  suggestedName = suggestUniqueNickname(data.state.players);
+                }
+                showToast(conflictNotice, 'info');
+              } else {
+                throw joinErr;
+              }
+            }
+          }
+        } else {
+          const conflicting = findPlayerByKey(data.state.players, nickname);
+          if (conflicting) {
+            conflictNotice = `昵称「${nickname}」已被房间内玩家「${conflicting.name}」使用，请更换一个不同的昵称入座`;
+            suggestedName = suggestUniqueNickname(data.state.players);
+          } else {
+            suggestedName = localStorage.getItem(STORAGE_NICKNAME_KEY)
+              ? nickname
+              : suggestUniqueNickname(data.state.players);
+          }
+        }
+      }
+    } else {
+      const ownedPlayer = ownedName ? findPlayerByKey(data.state.players, ownedName) : null;
+      if (ownedName && !ownedPlayer) {
+        forgetJoinedRoom(cleanRoom);
+      }
+      const matchedByNickname =
+        !fromInvite && !fromRoomList && hasExplicitIdentity
+          ? findPlayerByKey(data.state.players, nickname)
+          : null;
+      const resolvedPlayer = ownedPlayer || matchedByNickname;
+      if (resolvedPlayer) {
+        targetPlayer = resolvedPlayer.name;
+        if (ownedPlayer) rememberJoinedRoom(cleanRoom, resolvedPlayer.name);
+        if (resolvedPlayer.name !== initialQueryPlayer) {
+          data = await apiFetch(buildStateUrl(cleanRoom, resolvedPlayer.name));
+          if (enterSeq !== appState.latestStateSeq) return;
+        }
+      } else {
+        targetPlayer = '';
+      }
     }
 
     if (enterSeq !== appState.latestStateSeq) return;
 
     appState.roomId = cleanRoom;
+    appState.playerName = targetPlayer;
+    appState.nameConflictNotice = conflictNotice;
+    appState.suggestedSeatName = suggestedName;
     appState.roomState = data.state;
-    appState.showIdentity = false;
+    appState.showIdentity = Boolean(data.state.phase !== 'lobby' && data.state.privateView);
     appState.judgeConfirmed = false;
     appState.selectedTeam = [];
     appState.selectedTarget = '';
     syncUrlRoom(cleanRoom);
+    el.appShell.classList.add('in-room');
+    if (el.roomMoreMenu) el.roomMoreMenu.open = false;
     el.homeView.classList.add('hidden');
     el.roomView.classList.remove('hidden');
     renderRoom();
     startPolling();
   } catch (err) {
+    if (enterSeq !== appState.latestStateSeq) return;
     showToast(err.message, 'error');
     if (appState.roomId === cleanRoom) {
       leaveToHome();
@@ -303,10 +494,14 @@ function leaveToHome() {
   appState.roomState = null;
   appState.showIdentity = false;
   appState.judgeConfirmed = false;
+  appState.nameConflictNotice = '';
+  appState.suggestedSeatName = '';
   appState.playerName = appState.homeNickname;
   el.nicknameInput.value = appState.homeNickname;
   el.judgeModal.classList.add('hidden');
+  if (el.roomMoreMenu) el.roomMoreMenu.open = false;
   syncUrlRoom(null);
+  el.appShell.classList.remove('in-room');
   el.roomView.classList.add('hidden');
   el.homeView.classList.remove('hidden');
   loadRoomsList();
@@ -319,9 +514,7 @@ async function refreshRoomState({ silent = false } = {}) {
   const reqSeq = ++appState.latestStateSeq;
   appState.isFetching = true;
   try {
-    const data = await apiFetch(
-      `/api/rooms/${encodeURIComponent(targetRoom)}/state?player=${encodeURIComponent(targetPlayer)}`
-    );
+    const data = await apiFetch(buildStateUrl(targetRoom, targetPlayer));
     if (
       reqSeq !== appState.latestStateSeq ||
       appState.roomId !== targetRoom ||
@@ -335,8 +528,12 @@ async function refreshRoomState({ silent = false } = {}) {
     if (prevPhase !== data.state.phase) {
       appState.selectedTeam = [];
       appState.selectedTarget = '';
-      if (prevPhase === 'lobby' || data.state.phase === 'lobby') {
+      if (data.state.phase === 'lobby') {
         appState.showIdentity = false;
+        appState.judgeConfirmed = false;
+        el.judgeModal.classList.add('hidden');
+      } else if (prevPhase === 'lobby') {
+        appState.showIdentity = Boolean(data.state.privateView);
         appState.judgeConfirmed = false;
         el.judgeModal.classList.add('hidden');
       }
@@ -359,7 +556,7 @@ async function refreshRoomState({ silent = false } = {}) {
 
 async function runRoomAction(endpoint, body, successMessage) {
   const targetRoom = appState.roomId;
-  if (!targetRoom || appState.isSubmitting) return;
+  if (!targetRoom || appState.isSubmitting) return false;
   appState.isSubmitting = true;
   const reqSeq = ++appState.latestStateSeq;
   try {
@@ -368,27 +565,35 @@ async function runRoomAction(endpoint, body, successMessage) {
       body: { player: appState.playerName, ...body },
     });
     if (appState.roomId !== targetRoom || reqSeq !== appState.latestStateSeq) {
-      return;
+      return false;
     }
     const prevPhase = appState.roomState?.phase;
     appState.roomState = data.state;
     appState.selectedTeam = [];
     appState.selectedTarget = '';
-    if (prevPhase && prevPhase !== data.state.phase && (prevPhase === 'lobby' || data.state.phase === 'lobby')) {
-      appState.showIdentity = false;
-      appState.judgeConfirmed = false;
-      el.judgeModal.classList.add('hidden');
+    if (prevPhase && prevPhase !== data.state.phase) {
+      if (data.state.phase === 'lobby') {
+        appState.showIdentity = false;
+        appState.judgeConfirmed = false;
+        el.judgeModal.classList.add('hidden');
+      } else if (prevPhase === 'lobby') {
+        appState.showIdentity = Boolean(data.state.privateView);
+        appState.judgeConfirmed = false;
+        el.judgeModal.classList.add('hidden');
+      }
     }
     renderRoom();
     if (successMessage) showToast(successMessage, 'success');
+    return true;
   } catch (err) {
-    if (appState.roomId !== targetRoom) return;
+    if (appState.roomId !== targetRoom) return false;
     if (err.code === 'ROOM_NOT_FOUND' || err.status === 404) {
       showToast('该房间已不存在或已被删除', 'error');
       leaveToHome();
-      return;
+      return false;
     }
     showToast(err.message, 'error');
+    return false;
   } finally {
     appState.isSubmitting = false;
   }
@@ -417,9 +622,9 @@ function renderRoom() {
 
   el.roomCodeText.textContent = s.roomId;
   el.phaseBadge.textContent = s.phaseLabel;
-  el.playerCountBadge.textContent = `${s.playerCount} 人`;
+  el.playerCountBadge.textContent = `${s.playerCount}人`;
   el.versionBadge.textContent = `v${s.version}`;
-  el.scoreSummaryText.textContent = `好人 ${s.goodWins} : ${s.evilWins} 坏人`;
+  el.scoreSummaryText.innerHTML = `<span style="color:var(--good)">好人 ${s.goodWins}</span> : <span style="color:var(--evil)">${s.evilWins} 坏人</span>`;
   if (s.phase !== 'lobby' && s.plannedRoles && s.plannedRoles.length) {
     el.inGameRolesText.textContent = `本局板子：${formatPlannedRolesText(s.plannedRoles)}${
       s.config.ladyOfLake ? ' · 含湖中女神' : ''
@@ -430,55 +635,60 @@ function renderRoom() {
     el.inGameRolesText.classList.add('hidden');
   }
 
-  // Perspective switcher
-  const options = [];
-  const seatedNames = new Set(s.players.map((p) => p.name));
-  for (const p of s.players) {
-    options.push(p.name);
+  // Current player badge + overflow perspective switcher
+  const mePlayer = s.players.find((p) => p.name === appState.playerName);
+  if (el.currentPlayerBadge) {
+    el.currentPlayerBadge.textContent = mePlayer ? mePlayer.name : '旁观';
+    el.currentPlayerBadge.classList.toggle('is-spectator', !mePlayer);
   }
-  if (!seatedNames.has(appState.playerName)) {
-    options.unshift(appState.playerName);
+
+  const seatedNames = new Set(s.players.map((p) => p.name));
+  const options = s.players.map((p) => ({ value: p.name, label: p.name }));
+  if (!appState.playerName) {
+    options.unshift({ value: '', label: '未入座（旁观）' });
+  } else if (!seatedNames.has(appState.playerName)) {
+    options.unshift({ value: appState.playerName, label: `${appState.playerName}（未入座）` });
   }
   el.perspectiveSelect.innerHTML = options
     .map(
-      (name) =>
-        `<option value="${escapeHtml(name)}" ${name === appState.playerName ? 'selected' : ''}>${escapeHtml(name)}${
-          seatedNames.has(name) ? '' : '（未入座）'
-        }</option>`
+      (opt) =>
+        `<option value="${escapeHtml(opt.value)}" ${
+          opt.value === appState.playerName ? 'selected' : ''
+        }>${escapeHtml(opt.label)}</option>`
     )
     .join('');
 
   // Reject track
-  el.rejectTrackText.textContent = `${s.rejectTrack} / 5`;
+  el.rejectTrackText.textContent = `${s.rejectTrack}/5`;
   el.rejectTrackDots.innerHTML = Array.from({ length: 5 }, (_, i) =>
     `<span class="reject-dot ${i < s.rejectTrack ? 'filled' : ''}"></span>`
   ).join('');
 
-  // Quest track
+  // Quest track (always 5 columns)
   if (!s.questPlan.length) {
     el.questTrack.innerHTML =
-      '<div class="empty-state" style="grid-column: 1 / -1">集齐 5 至 10 名玩家后将显示 5 轮任务人数规模</div>';
+      '<div class="empty-state" style="grid-column: 1 / -1">集齐 5–10 人后显示 5 轮任务规模</div>';
   } else {
     el.questTrack.innerHTML = s.questPlan
       .map((q) => {
         let cls = 'quest-node';
-        let statusLabel = '未开始';
+        let statusLabel = '待战';
         if (q.status === 'current') {
           cls += ' current';
           statusLabel = '进行中';
         } else if (q.result) {
           cls += q.result.passed ? ' passed' : ' failed';
           statusLabel = q.result.passed
-            ? `成功 (${q.result.successCount}成/${q.result.failCount}败)`
-            : `失败 (${q.result.successCount}成/${q.result.failCount}败)`;
+            ? `✓ ${q.result.successCount}:${q.result.failCount}`
+            : `✗ ${q.result.successCount}:${q.result.failCount}`;
         }
         return `
           <div class="${cls}">
-            <div class="quest-title">第 ${q.questNumber} 轮</div>
-            <div class="quest-size">${q.teamSize} 人</div>
-            <div class="quest-sub ${q.requiredFails > 1 ? 'two-fails' : ''}">
-              ${q.requiredFails > 1 ? '需 2 败失败' : '1 败即失败'}
+            <div class="quest-head-row">
+              <span>R${q.questNumber}</span>
+              ${q.requiredFails > 1 ? '<span class="quest-two-badge">2败</span>' : ''}
             </div>
+            <div class="quest-size">${q.teamSize}人</div>
             <div class="quest-sub">${escapeHtml(statusLabel)}</div>
           </div>
         `;
@@ -494,50 +704,60 @@ function renderRoom() {
 
 function renderIdentityCard(s) {
   if (s.phase === 'lobby') {
+    el.identitySummary.textContent = '我的秘密身份 · 发牌后可查看';
+    el.identityHeadBar?.classList.add('is-disabled');
     el.toggleIdentityBtn.disabled = true;
-    el.toggleIdentityBtn.textContent = '开局后可查看';
-    el.identityBody.innerHTML = '<div class="identity-hidden-box">游戏尚未开始，发牌后可在此点击查看自己的秘密身份与夜间视野。</div>';
+    el.toggleIdentityBtn.textContent = '待开局';
+    el.identityBody.classList.add('hidden');
+    el.identityBody.innerHTML = '';
     return;
   }
 
   const pv = s.privateView;
   if (!pv) {
+    el.identitySummary.textContent = appState.playerName
+      ? `旁观视角（${appState.playerName} 未入座）`
+      : '旁观视角（未入座）';
+    el.identityHeadBar?.classList.add('is-disabled');
     el.toggleIdentityBtn.disabled = true;
-    el.toggleIdentityBtn.textContent = '旁观视角';
-    el.identityBody.innerHTML = `<div class="identity-hidden-box">当前视角「${escapeHtml(
-      appState.playerName
-    )}」未在本局座位中，可在右上角切换视角查看对应玩家。</div>`;
+    el.toggleIdentityBtn.textContent = '旁观';
+    el.identityBody.classList.add('hidden');
+    el.identityBody.innerHTML = '';
     return;
   }
 
+  el.identityHeadBar?.classList.remove('is-disabled');
   el.toggleIdentityBtn.disabled = false;
-  el.toggleIdentityBtn.textContent = appState.showIdentity ? '隐藏我的身份' : '点击显示我的身份';
+  el.toggleIdentityBtn.textContent = appState.showIdentity ? '隐藏身份' : '查看身份';
 
   if (!appState.showIdentity) {
-    el.identityBody.innerHTML = `<div class="identity-hidden-box">身份已隐藏（当前视角：<strong>${escapeHtml(
-      pv.player
-    )}</strong>）。确认周围无人偷窥后点击右上角按钮查看。</div>`;
+    el.identitySummary.innerHTML = `我的身份（<strong>${escapeHtml(pv.player)}</strong>）· 防窥已隐藏`;
+    el.identityBody.classList.add('hidden');
+    el.identityBody.innerHTML = '';
     return;
   }
+
+  el.identitySummary.innerHTML = `<strong>${escapeHtml(pv.player)}</strong> · ${escapeHtml(pv.roleName)}`;
+  el.identityBody.classList.remove('hidden');
 
   const visionHtml = pv.vision.length
     ? `<ul class="vision-list">${pv.vision
         .map(
           (v) =>
-            `<li class="vision-chip">${escapeHtml(v.name)} · <span class="muted-text">${escapeHtml(
+            `<li class="vision-chip">#${v.seat + 1} ${escapeHtml(v.name)} · <span class="muted-text">${escapeHtml(
               v.label
             )}</span></li>`
         )
         .join('')}</ul>`
-    : '<p class="muted-text" style="margin-top:8px">夜间视野：无可见目标</p>';
+    : '<p class="muted-text" style="margin-top:6px">夜间视野：无可见目标</p>';
 
   const ladyHtml = pv.ladyResults.length
-    ? `<div style="margin-top:10px"><strong>湖中女神查验记录：</strong>${pv.ladyResults
+    ? `<div style="margin-top:8px"><strong style="font-size:0.8rem">女神查验：</strong>${pv.ladyResults
         .map(
           (item) =>
-            `<span class="pill ${item.alignment === 'good' ? 'pill-good' : 'pill-evil'}" style="margin-left:6px">第${
+            `<span class="pill ${item.alignment === 'good' ? 'pill-good' : 'pill-evil'}" style="margin-left:4px">R${
               item.afterQuest
-            }轮后 ${escapeHtml(item.target)} = ${item.alignment === 'good' ? '好人' : '坏人'}</span>`
+            } ${escapeHtml(item.target)}=${item.alignment === 'good' ? '好人' : '坏人'}</span>`
         )
         .join('')}</div>`
     : '';
@@ -550,7 +770,7 @@ function renderIdentityCard(s) {
           portraitUrl
             ? `<img class="identity-portrait" src="${portraitUrl}" alt="${escapeHtml(
                 pv.roleName
-              )}" width="120" height="120" />`
+              )}" width="80" height="80" />`
             : ''
         }
         <div class="identity-main">
@@ -561,8 +781,8 @@ function renderIdentityCard(s) {
             )}</span>
           </div>
           <p class="muted-text">${escapeHtml(pv.description)}</p>
-          <div style="margin-top:10px">
-            <strong style="font-size:0.86rem">夜间信息：</strong>
+          <div style="margin-top:6px">
+            <strong style="font-size:0.8rem">夜间信息：</strong>
             ${visionHtml}
           </div>
           ${ladyHtml}
@@ -574,16 +794,30 @@ function renderIdentityCard(s) {
 
 function renderActionPanel(s) {
   const me = s.players.find((p) => p.name === appState.playerName);
+  const currentQuestInfo = s.questPlan?.find((q) => q.questNumber === s.questNumber) || null;
+  const protectNote =
+    currentQuestInfo && currentQuestInfo.requiredFails > 1
+      ? `<p class="protect-note">保护轮规则：第 ${s.questNumber} 轮需要 ${currentQuestInfo.requiredFails} 张「任务失败」才判定任务失败</p>`
+      : '';
+  const dangerRejectHtml =
+    s.rejectTrack === 4
+      ? '<p class="danger-note">高危警告：本轮已连续流局 4/5 次，若本次组队再被否决，坏人阵营将直接获胜！</p>'
+      : '';
 
   if (s.phase === 'lobby') {
     el.actionTitle.textContent = '等待阶段 · 人员与板子配置';
     const isAuto = s.config.mode === 'auto';
+    const suggestedValue = appState.suggestedSeatName || suggestUniqueNickname(s.players);
+    const conflictHtml =
+      !me && appState.nameConflictNotice
+        ? `<p class="conflict-note">${escapeHtml(appState.nameConflictNotice)}</p>`
+        : '';
     const joinBtnHtml = me
       ? `<button id="leaveRoomBtn" class="btn btn-ghost" type="button">离开座位</button>`
-      : `<div class="inline-row" style="flex:1;min-width:220px">
+      : `<div class="inline-row compact-inline" style="flex:1;min-width:220px">
           <input id="seatNicknameInput" type="text" maxlength="24" value="${escapeHtml(
-            appState.playerName
-          )}" placeholder="输入你的昵称" autocomplete="off" />
+            suggestedValue
+          )}" placeholder="输入唯一昵称（同房不可重名）" autocomplete="off" />
           <button id="seatJoinBtn" class="btn btn-primary" type="button">加入座位</button>
         </div>`;
 
@@ -593,6 +827,7 @@ function renderActionPanel(s) {
         : '';
 
     el.actionBody.innerHTML = `
+      ${conflictHtml}
       <div class="config-box">
         <div class="radio-row">
           <label class="check-row">
@@ -667,7 +902,9 @@ function renderActionPanel(s) {
 
     if (!isLeader) {
       el.actionBody.innerHTML = `
-        <p>当前队长为 <strong style="color:var(--gold)">${escapeHtml(
+        ${dangerRejectHtml}
+        ${protectNote}
+        <p class="action-prompt">当前队长为 <strong style="color:var(--gold)">${escapeHtml(
           s.currentLeader
         )}</strong>，需要选择 <strong>${reqSize}</strong> 名玩家执行第 ${s.questNumber} 轮任务。</p>
         <p class="muted-text">等待队长提交出队名单...</p>
@@ -679,7 +916,9 @@ function renderActionPanel(s) {
     appState.selectedTeam = appState.selectedTeam.filter((n) => validSet.has(n));
 
     el.actionBody.innerHTML = `
-      <p>你是本轮队长！请选择 <strong>${reqSize}</strong> 名出队玩家（已选 ${
+      ${dangerRejectHtml}
+      ${protectNote}
+      <p class="action-prompt">你是本轮队长！请选择 <strong>${reqSize}</strong> 名出队玩家（已选 ${
         appState.selectedTeam.length
       } / ${reqSize}）：</p>
       <div class="team-picker">
@@ -688,12 +927,12 @@ function renderActionPanel(s) {
             const selected = appState.selectedTeam.includes(p.name);
             return `<button type="button" class="pick-btn team-member-btn ${
               selected ? 'selected' : ''
-            }" data-player="${escapeHtml(p.name)}">${escapeHtml(p.name)}</button>`;
+            }" data-player="${escapeHtml(p.name)}">#${p.seat + 1} ${escapeHtml(p.name)}</button>`;
           })
           .join('')}
       </div>
       <div class="action-buttons">
-        <button id="submitTeamBtn" class="btn btn-primary" type="button" ${
+        <button id="submitTeamBtn" class="btn btn-primary btn-full" type="button" ${
           appState.selectedTeam.length === reqSize ? '' : 'disabled'
         }>提交出队名单</button>
       </div>
@@ -702,27 +941,44 @@ function renderActionPanel(s) {
   }
 
   if (s.phase === 'team_vote') {
-    el.actionTitle.textContent = `第 ${s.questNumber} 轮 · 全员组队投票`;
+    el.actionTitle.textContent = `第 ${s.questNumber} 轮 · 全员组队暗投`;
     const votedCount = s.teamVoteProgress.votedCount;
     const total = s.teamVoteProgress.totalPlayers;
     const myVoted = me ? me.hasVotedTeam : false;
+    const myVote = s.privateView?.myTeamVote;
+    const waitingNames = s.players.filter((p) => !p.hasVotedTeam).map((p) => p.name);
+    const remainCount = Math.max(0, total - votedCount);
+
+    let voteControlsHtml = '';
+    if (!me) {
+      voteControlsHtml =
+        '<span class="muted-text">你当前处于旁观视角，无法投票（同机测试可在右上角「⋯」中切换座位）</span>';
+    } else if (myVoted) {
+      const voteWord = myVote === true ? '赞成出队' : myVote === false ? '反对出队' : '已提交';
+      const pillClass = myVote === false ? 'pill-evil' : 'pill-good';
+      voteControlsHtml = `<span class="pill ${pillClass}">你已锁定投票：「${voteWord}」（保密中，待其余 ${remainCount} 人投完后同时亮票）</span>`;
+    } else {
+      voteControlsHtml = `
+        <button id="voteApproveBtn" class="btn btn-good" type="button">✓ 赞成出队</button>
+        <button id="voteRejectBtn" class="btn btn-danger" type="button">✗ 反对出队</button>
+      `;
+    }
 
     el.actionBody.innerHTML = `
-      <p>队长 <strong>${escapeHtml(s.currentLeader)}</strong> 提名出队名单：
+      ${dangerRejectHtml}
+      ${protectNote}
+      <div class="blind-vote-banner">同步暗投 · 亮票前互相不可见，全员提交后同时公开所有人的票</div>
+      <p class="action-prompt">队长 <strong>${escapeHtml(s.currentLeader)}</strong> 提名出队名单：
         <strong style="color:var(--gold)">${s.proposedTeam.map(escapeHtml).join('、')}</strong>
       </p>
-      <p class="muted-text">当前投票进度：<strong>${votedCount} / ${total}</strong> 人已投票（全部投票后自动公开并裁决）</p>
-      <div class="action-buttons">
-        ${
-          !me
-            ? '<span class="muted-text">你当前处于旁观视角，无法投票</span>'
-            : myVoted
-            ? '<span class="pill pill-good">你已提交投票，等待其他玩家...</span>'
-            : `
-              <button id="voteApproveBtn" class="btn btn-good" type="button">赞成出队</button>
-              <button id="voteRejectBtn" class="btn btn-danger" type="button">反对出队</button>
-            `
-        }
+      <p class="muted-text">当前投票进度：<strong>${votedCount} / ${total}</strong> 人已提交（仅标记是否已投，不透露票型）</p>
+      ${
+        waitingNames.length
+          ? `<p class="wait-players-line">等待投票：${waitingNames.map(escapeHtml).join('、')}</p>`
+          : ''
+      }
+      <div class="${me && !myVoted ? 'action-buttons-split' : 'action-buttons'}">
+        ${voteControlsHtml}
       </div>
     `;
     return;
@@ -734,26 +990,34 @@ function renderActionPanel(s) {
     const totalTeam = s.questVoteProgress.totalTeamSize;
     const onTeam = me && me.isOnProposedTeam;
     const mySubmitted = me && me.hasSubmittedQuest;
+    const myQuestVote = s.privateView?.myQuestVote;
     const isGood = s.privateView?.alignment === 'good';
 
+    let questControlsHtml = '';
+    if (!onTeam) {
+      questControlsHtml = '<span class="muted-text">你不在本轮任务小队中，等待出队成员完成任务...</span>';
+    } else if (mySubmitted) {
+      const cardWord =
+        myQuestVote === true ? '任务成功' : myQuestVote === false ? '任务失败' : '已提交';
+      const cardClass = myQuestVote === false ? 'pill-evil' : 'pill-good';
+      questControlsHtml = `<span class="pill ${cardClass}">你已秘密提交：「${cardWord}」（等待其余队友，全员提交后仅公开总票数）</span>`;
+    } else {
+      questControlsHtml = `
+        <button id="questSuccessBtn" class="btn btn-good" type="button">投：任务成功</button>
+        <button id="questFailBtn" class="btn btn-danger" type="button" ${
+          isGood ? 'disabled title="规则限制：好人阵营只能投任务成功"' : ''
+        }>投：任务失败</button>
+      `;
+    }
+
     el.actionBody.innerHTML = `
-      <p>任务小队成员：<strong style="color:var(--gold)">${s.proposedTeam
+      ${protectNote}
+      <p class="action-prompt">任务小队成员：<strong style="color:var(--gold)">${s.proposedTeam
         .map(escapeHtml)
         .join('、')}</strong></p>
       <p class="muted-text">当前执行进度：<strong>${subCount} / ${totalTeam}</strong> 人已提交任务卡（全员提交后自动洗牌计票，不公开个人出票）</p>
-      <div class="action-buttons">
-        ${
-          !onTeam
-            ? '<span class="muted-text">你不在本轮任务小队中，等待出队成员完成任务...</span>'
-            : mySubmitted
-            ? '<span class="pill pill-good">你已提交任务卡，等待队友...</span>'
-            : `
-              <button id="questSuccessBtn" class="btn btn-good" type="button">投：任务成功</button>
-              <button id="questFailBtn" class="btn btn-danger" type="button" ${
-                isGood ? 'disabled title="规则限制：好人阵营只能投任务成功"' : ''
-              }>投：任务失败</button>
-            `
-        }
+      <div class="${onTeam && !mySubmitted ? 'action-buttons-split' : 'action-buttons'}">
+        ${questControlsHtml}
       </div>
       ${
         onTeam && !mySubmitted && isGood
@@ -772,20 +1036,20 @@ function renderActionPanel(s) {
       <div class="lady-banner">
         ${
           ladyImg
-            ? `<img class="lady-portrait" src="${ladyImg}" alt="湖中女神" width="76" height="76" />`
+            ? `<img class="lady-portrait" src="${ladyImg}" alt="湖中女神" width="64" height="64" />`
             : ''
         }
         <div>
-          <p style="margin:0 0 4px">
+          <p style="margin:0 0 3px;font-size:0.88rem">
             ${
               isHolder
-                ? '你持有<strong>湖中女神</strong>！请选择一名尚未持有过湖中女神的玩家查验其真实阵营。'
+                ? '你持有<strong>湖中女神</strong>！请选择一名尚未持有过女神的玩家查验真实阵营。'
                 : `当前湖中女神持有者为 <strong style="color:var(--gold)">${escapeHtml(
                     s.ladyHolder
                   )}</strong>，正在选择查验目标...`
             }
           </p>
-          <p class="muted-text">查验仅告知好人/坏人阵营且只对查验者可见，随后信物自动移交被查验者。</p>
+          <p class="muted-text">结果仅查验者可见，随后信物移交被查验者。</p>
         </div>
       </div>
     `;
@@ -798,20 +1062,23 @@ function renderActionPanel(s) {
       appState.selectedTarget = '';
     }
 
+    const seatByName = new Map(s.players.map((p) => [p.name, p.seat]));
     el.actionBody.innerHTML = `
       ${ladyBannerHtml}
       <div class="team-picker">
         ${s.ladyEligibleTargets
           .map((name) => {
             const selected = appState.selectedTarget === name;
+            const seat = seatByName.get(name);
+            const prefix = typeof seat === 'number' ? `#${seat + 1} ` : '';
             return `<button type="button" class="pick-btn target-btn ${
               selected ? 'selected' : ''
-            }" data-target="${escapeHtml(name)}">${escapeHtml(name)}</button>`;
+            }" data-target="${escapeHtml(name)}">${prefix}${escapeHtml(name)}</button>`;
           })
           .join('')}
       </div>
       <div class="action-buttons">
-        <button id="submitLadyBtn" class="btn btn-primary" type="button" ${
+        <button id="submitLadyBtn" class="btn btn-primary btn-full" type="button" ${
           appState.selectedTarget ? '' : 'disabled'
         }>确认查验</button>
       </div>
@@ -824,7 +1091,7 @@ function renderActionPanel(s) {
     const isAssassin = s.assassinPlayer === appState.playerName;
     if (!isAssassin) {
       el.actionBody.innerHTML = `
-        <p>好人阵营已完成 3 次任务！现在由刺客 <strong style="color:var(--evil)">${escapeHtml(
+        <p class="action-prompt">好人阵营已完成 3 次任务！现在由刺客 <strong style="color:var(--evil)">${escapeHtml(
           s.assassinPlayer || '未知'
         )}</strong> 选择一名玩家进行刺杀...</p>
       `;
@@ -834,25 +1101,25 @@ function renderActionPanel(s) {
     const knownEvil = new Set((s.privateView?.vision || []).map((v) => v.name));
     const targets = s.players
       .filter((p) => p.name !== appState.playerName && !knownEvil.has(p.name))
-      .map((p) => p.name);
-    if (!targets.includes(appState.selectedTarget)) {
+      .map((p) => p);
+    if (!targets.some((p) => p.name === appState.selectedTarget)) {
       appState.selectedTarget = '';
     }
 
     el.actionBody.innerHTML = `
-      <p>你是刺客！好人已达成 3 次任务成功，刺中「梅林」即可逆转获胜。请选择你的刺杀目标<span class="muted-text">（已自动排除自己与夜间已知的坏人队友）</span>：</p>
+      <p class="action-prompt">你是刺客！好人已达成 3 次任务成功，刺中「梅林」即可逆转获胜。请选择你的刺杀目标<span class="muted-text">（已自动排除自己与已知坏人队友）</span>：</p>
       <div class="team-picker">
         ${targets
-          .map((name) => {
-            const selected = appState.selectedTarget === name;
+          .map((p) => {
+            const selected = appState.selectedTarget === p.name;
             return `<button type="button" class="pick-btn target-btn ${
               selected ? 'selected' : ''
-            }" data-target="${escapeHtml(name)}">${escapeHtml(name)}</button>`;
+            }" data-target="${escapeHtml(p.name)}">#${p.seat + 1} ${escapeHtml(p.name)}</button>`;
           })
           .join('')}
       </div>
       <div class="action-buttons">
-        <button id="submitAssassinateBtn" class="btn btn-danger" type="button" ${
+        <button id="submitAssassinateBtn" class="btn btn-danger btn-full" type="button" ${
           appState.selectedTarget ? '' : 'disabled'
         }>执行刺杀</button>
       </div>
@@ -865,10 +1132,10 @@ function renderActionPanel(s) {
   el.actionBody.innerHTML = `
     <div class="winner-banner ${s.winner}">
       <h3>${escapeHtml(s.winnerName)}获胜！</h3>
-      <p style="margin:0">${escapeHtml(s.winReasonText)}</p>
+      <p style="margin:0;font-size:0.88rem">${escapeHtml(s.winReasonText)}</p>
       ${
         s.assassination
-          ? `<p class="muted-text" style="margin-top:6px">刺杀详情：刺客「${escapeHtml(
+          ? `<p class="muted-text" style="margin-top:4px">刺杀详情：刺客「${escapeHtml(
               s.assassination.assassin
             )}」刺杀了「${escapeHtml(s.assassination.target)}」（${
               s.assassination.hitMerlin ? '命中梅林' : '未中梅林'
@@ -903,7 +1170,7 @@ function renderActionPanel(s) {
                       avatar
                         ? `<img class="role-mini-avatar" src="${avatar}" alt="${escapeHtml(
                             p.roleName
-                          )}" width="32" height="32" loading="lazy" />`
+                          )}" width="28" height="28" loading="lazy" />`
                         : ''
                     }
                     <strong>${escapeHtml(p.roleName)}</strong>
@@ -917,24 +1184,29 @@ function renderActionPanel(s) {
       </table>
     </div>
     <div class="action-buttons">
-      <button id="resetRoomBtn" class="btn btn-primary" type="button">再来一局（保留玩家）</button>
+      <button id="resetRoomBtn" class="btn btn-primary btn-full" type="button">再来一局（保留玩家）</button>
     </div>
   `;
 }
 
 function renderPlayersList(s) {
-  el.ladyStatusText.textContent = s.ladyHolder ? `湖中女神：${s.ladyHolder}` : '';
+  el.ladyStatusText.textContent = s.ladyHolder ? `女神：${s.ladyHolder}` : '';
+  const isBlindTeamVoting = s.phase === 'team_vote';
+  const lastProposal =
+    !isBlindTeamVoting && s.phase !== 'lobby' && s.proposalHistory && s.proposalHistory.length
+      ? s.proposalHistory[s.proposalHistory.length - 1]
+      : null;
+
   el.playersList.innerHTML = s.players
     .map((p) => {
       const tags = [];
-      if (p.isHost) tags.push('<span class="mini-tag">房主</span>');
+      if (s.phase === 'lobby' && p.isHost) tags.push('<span class="mini-tag">房主</span>');
       if (p.isLeader) tags.push('<span class="mini-tag leader">队长</span>');
       if (p.isOnProposedTeam) tags.push('<span class="mini-tag team">出队</span>');
-      if (s.phase === 'team_vote' && p.hasVotedTeam) tags.push('<span class="mini-tag voted">已投票</span>');
       if (s.phase === 'quest_vote' && p.isOnProposedTeam && p.hasSubmittedQuest) {
-        tags.push('<span class="mini-tag voted">已交任务</span>');
+        tags.push('<span class="mini-tag voted">已交卡</span>');
       }
-      if (p.hasLadyOfLake) tags.push('<span class="mini-tag lady">湖中女神</span>');
+      if (p.hasLadyOfLake) tags.push('<span class="mini-tag lady">女神</span>');
       if (s.phase === 'finished' && p.roleName) {
         tags.push(
           `<span class="pill ${p.alignment === 'good' ? 'pill-good' : 'pill-evil'}">${escapeHtml(
@@ -943,12 +1215,29 @@ function renderPlayersList(s) {
         );
       }
 
+      let voteBadgeHtml = '';
+      if (isBlindTeamVoting) {
+        voteBadgeHtml = p.hasVotedTeam
+          ? '<span class="seat-vote-badge sealed" title="已完成暗投，亮票前不可见">已投</span>'
+          : '<span class="seat-vote-badge pending" title="尚未提交投票">待投</span>';
+      } else if (lastProposal && Object.prototype.hasOwnProperty.call(lastProposal.votes, p.name)) {
+        const voted = Boolean(lastProposal.votes[p.name]);
+        voteBadgeHtml = `<span class="seat-vote-badge ${voted ? 'yes' : 'no'}" title="上轮组队公投">${
+          voted ? '赞' : '反'
+        }</span>`;
+      }
+
+      const cls = ['player-tile'];
+      if (p.name === appState.playerName) cls.push('is-self');
+      if (p.isOnProposedTeam) cls.push('is-team-member');
+
       return `
-        <div class="player-tile ${p.name === appState.playerName ? 'is-self' : ''}">
+        <div class="${cls.join(' ')}">
           <div class="player-tile-head">
             <span class="player-name">#${p.seat + 1} ${escapeHtml(p.name)}</span>
+            ${voteBadgeHtml}
           </div>
-          <div class="player-badges">${tags.join('') || '<span class="mini-tag">等待中</span>'}</div>
+          <div class="player-badges">${tags.join('')}</div>
         </div>
       `;
     })
@@ -959,7 +1248,7 @@ function renderHistoryPanel(s) {
   if (appState.activeTab === 'events') {
     const events = [...s.events].reverse();
     el.historyPanel.innerHTML = events.length
-      ? events
+      ? `<div class="log-list">${events
           .map(
             (ev) => `
           <div class="log-item">
@@ -968,53 +1257,93 @@ function renderHistoryPanel(s) {
           </div>
         `
           )
-          .join('')
+          .join('')}</div>`
       : '<div class="empty-state">暂无事件</div>';
     return;
   }
 
   if (appState.activeTab === 'proposals') {
-    const proposals = [...s.proposalHistory].reverse();
-    el.historyPanel.innerHTML = proposals.length
-      ? proposals
+    const proposals = s.proposalHistory || [];
+    if (!proposals.length) {
+      el.historyPanel.innerHTML = '<div class="empty-state">尚无已结算的组队投票</div>';
+      return;
+    }
+
+    const headCols = proposals
+      .map(
+        (item) => `
+        <th>
+          <span class="matrix-round">R${item.questNumber}.${item.proposalNumber}</span>
+          <span class="matrix-res ${item.approved ? 'ok' : 'rej'}">${item.approved ? '✓' : '✗'}${
+          item.approveCount
+        }:${item.rejectCount}</span>
+        </th>
+      `
+      )
+      .join('');
+
+    const bodyRows = s.players
+      .map((p) => {
+        const cells = proposals
           .map((item) => {
-            const approveList = [];
-            const rejectList = [];
-            for (const [player, ok] of Object.entries(item.votes)) {
-              if (ok) approveList.push(player);
-              else rejectList.push(player);
-            }
+            const isLeader = item.leader === p.name;
+            const isTeam = item.team.includes(p.name);
+            const hasVote = Object.prototype.hasOwnProperty.call(item.votes, p.name);
+            const voted = hasVote ? Boolean(item.votes[p.name]) : null;
+            const voteHtml =
+              voted === null
+                ? '<span class="muted-text">-</span>'
+                : `<span class="matrix-vote ${voted ? 'yes' : 'no'}">${voted ? '赞' : '反'}</span>`;
             return `
-            <div class="log-item">
-              <div class="log-meta">第 ${item.questNumber} 轮 · 第 ${item.proposalNumber} 次提名 · 队长 ${escapeHtml(
-              item.leader
-            )}</div>
-              <div>
-                出队：[${item.team.map(escapeHtml).join('、')}] →
-                <strong style="color:${item.approved ? '#34d399' : '#f87171'}">${
-              item.approved ? '通过' : '否决'
-            }</strong>
-                (${item.approveCount}:${item.rejectCount})
-              </div>
-              <div class="muted-text" style="margin-top:4px">
-                赞成：${approveList.length ? approveList.map(escapeHtml).join('、') : '无'} ｜
-                反对：${rejectList.length ? rejectList.map(escapeHtml).join('、') : '无'}
-              </div>
-            </div>
-          `;
+              <td class="matrix-cell ${isTeam ? 'is-team' : ''}" title="${escapeHtml(
+                `R${item.questNumber}.${item.proposalNumber} 队长:${item.leader}${isTeam ? ' (出队)' : ''}`
+              )}">
+                ${isLeader ? '<span class="matrix-leader-dot" title="队长">队</span>' : ''}${voteHtml}
+              </td>
+            `;
           })
-          .join('')
-      : '<div class="empty-state">尚无已结算的组队投票</div>';
+          .join('');
+        return `
+          <tr>
+            <th scope="row" class="matrix-player ${p.name === appState.playerName ? 'is-self' : ''}"><span class="matrix-player-name">#${
+              p.seat + 1
+            } ${escapeHtml(p.name)}</span></th>
+            ${cells}
+          </tr>
+        `;
+      })
+      .join('');
+
+    el.historyPanel.innerHTML = `
+      <div class="matrix-legend">
+        <span class="legend-item"><span class="matrix-vote yes">赞</span>/<span class="matrix-vote no">反</span> 公投</span>
+        <span class="legend-item"><span class="legend-team-box"></span> 蓝框=入选出队</span>
+        <span class="legend-item"><span class="matrix-leader-dot">队</span> 队长</span>
+      </div>
+      <div class="matrix-wrap">
+        <table class="vote-matrix">
+          <thead>
+            <tr>
+              <th class="matrix-sticky-col">玩家</th>
+              ${headCols}
+            </tr>
+          </thead>
+          <tbody>
+            ${bodyRows}
+          </tbody>
+        </table>
+      </div>
+    `;
     return;
   }
 
   const quests = [...s.questHistory].reverse();
   el.historyPanel.innerHTML = quests.length
-    ? quests
+    ? `<div class="log-list">${quests
         .map(
           (q) => `
         <div class="log-item">
-          <div class="log-meta">第 ${q.questNumber} 轮任务 · 队长 ${escapeHtml(q.leader)}</div>
+          <div class="log-meta">第 ${q.questNumber} 轮 · 队长 ${escapeHtml(q.leader)}</div>
           <div>
             出队：[${q.team.map(escapeHtml).join('、')}] →
             <strong style="color:${q.passed ? '#38bdf8' : '#f87171'}">${
@@ -1025,7 +1354,7 @@ function renderHistoryPanel(s) {
         </div>
       `
         )
-        .join('')
+        .join('')}</div>`
     : '<div class="empty-state">尚无已结算的任务</div>';
 }
 
@@ -1121,19 +1450,21 @@ async function loadJudgeView() {
 el.createRoomBtn.addEventListener('click', async () => {
   if (appState.isSubmitting) return;
   const nickname = el.nicknameInput.value.trim() || '玩家1';
-  setHomeNickname(nickname);
   const customId = el.customRoomIdInput.value.trim().toUpperCase();
   appState.isSubmitting = true;
   try {
     const data = await apiFetch('/api/rooms', {
       method: 'POST',
       body: {
-        host: appState.playerName,
+        host: nickname,
         ...(customId ? { roomId: customId } : {}),
       },
     });
+    const canonicalHost = data.state?.host || nickname;
+    setHomeNickname(canonicalHost);
     el.customRoomIdInput.value = '';
-    await enterRoom(data.roomId, false);
+    rememberJoinedRoom(data.roomId, canonicalHost);
+    await enterRoom(data.roomId, { autoJoin: false });
     showToast(`房间 ${data.roomId} 创建成功`, 'success');
   } catch (err) {
     showToast(err.message, 'error');
@@ -1147,7 +1478,7 @@ el.customRoomIdInput.addEventListener('keydown', (e) => {
 });
 
 el.joinRoomBtn.addEventListener('click', () => {
-  enterRoom(el.joinRoomIdInput.value, true);
+  enterRoom(el.joinRoomIdInput.value, { autoJoin: true, blockOnConflict: true });
 });
 
 el.joinRoomIdInput.addEventListener('keydown', (e) => {
@@ -1159,7 +1490,11 @@ el.refreshRoomsBtn.addEventListener('click', () => loadRoomsList());
 el.roomsList.addEventListener('click', (e) => {
   const enterBtn = e.target.closest('.enter-room-btn');
   if (enterBtn) {
-    enterRoom(enterBtn.dataset.roomId, true);
+    enterRoom(enterBtn.dataset.roomId, {
+      autoJoin: true,
+      blockOnConflict: false,
+      fromRoomList: true,
+    });
     return;
   }
   const delBtn = e.target.closest('.delete-room-btn');
@@ -1171,6 +1506,7 @@ el.roomsList.addEventListener('click', (e) => {
 el.perspectiveSelect.addEventListener('change', () => {
   setActivePerspective(el.perspectiveSelect.value);
   appState.showIdentity = false;
+  if (el.roomMoreMenu) el.roomMoreMenu.open = false;
   refreshRoomState();
 });
 
@@ -1181,7 +1517,10 @@ el.autoRefreshToggle.addEventListener('change', () => {
   else stopPolling();
 });
 
-el.manualRefreshBtn.addEventListener('click', () => refreshRoomState());
+el.manualRefreshBtn.addEventListener('click', () => {
+  if (el.roomMoreMenu) el.roomMoreMenu.open = false;
+  refreshRoomState();
+});
 
 el.copyInviteBtn.addEventListener('click', async () => {
   const shareUrl = `${window.location.origin}/?room=${encodeURIComponent(appState.roomId)}`;
@@ -1194,12 +1533,27 @@ el.copyInviteBtn.addEventListener('click', async () => {
 });
 
 el.backHomeBtn.addEventListener('click', () => leaveToHome());
-el.deleteCurrentRoomBtn.addEventListener('click', () => deleteRoom(appState.roomId, true));
+el.deleteCurrentRoomBtn.addEventListener('click', () => {
+  if (el.roomMoreMenu) el.roomMoreMenu.open = false;
+  deleteRoom(appState.roomId, true);
+});
 
-el.toggleIdentityBtn.addEventListener('click', () => {
+function toggleIdentityReveal() {
+  if (el.toggleIdentityBtn.disabled) return;
   appState.showIdentity = !appState.showIdentity;
   if (appState.roomState) renderIdentityCard(appState.roomState);
+}
+
+el.toggleIdentityBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  toggleIdentityReveal();
 });
+
+if (el.identityHeadBar) {
+  el.identityHeadBar.addEventListener('click', () => {
+    toggleIdentityReveal();
+  });
+}
 
 el.actionBody.addEventListener('change', async (e) => {
   const target = e.target;
@@ -1211,55 +1565,133 @@ el.actionBody.addEventListener('change', async (e) => {
   }
 });
 
+el.actionBody.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && e.target && e.target.id === 'seatNicknameInput') {
+    e.preventDefault();
+    document.getElementById('seatJoinBtn')?.click();
+  }
+});
+
 el.actionBody.addEventListener('click', async (e) => {
   const btn = e.target.closest('button');
   if (!btn) return;
 
   if (btn.id === 'seatJoinBtn') {
+    if (appState.isSubmitting || !appState.roomId) return;
     const seatInput = document.getElementById('seatNicknameInput');
-    const chosen = seatInput ? seatInput.value.trim() : appState.playerName;
+    const chosen = seatInput ? seatInput.value.trim() : '';
     if (!chosen) {
-      showToast('请输入你的玩家昵称', 'error');
+      showToast('请输入你的唯一玩家昵称', 'error');
+      if (seatInput) seatInput.focus();
       return;
     }
-    setHomeNickname(chosen);
-    await runRoomAction('join', {}, `已以「${appState.playerName}」加入房间`);
+    const targetRoom = appState.roomId;
+    appState.isSubmitting = true;
+    const reqSeq = ++appState.latestStateSeq;
+    try {
+      const data = await apiFetch(`/api/rooms/${encodeURIComponent(targetRoom)}/join`, {
+        method: 'POST',
+        body: { player: chosen },
+      });
+      if (appState.roomId !== targetRoom || reqSeq !== appState.latestStateSeq) return;
+      const canonicalName = findPlayerByKey(data.state.players, chosen)?.name || chosen;
+      setHomeNickname(canonicalName);
+      rememberJoinedRoom(targetRoom, canonicalName);
+      appState.nameConflictNotice = '';
+      appState.suggestedSeatName = '';
+      appState.roomState = data.state;
+      appState.selectedTeam = [];
+      appState.selectedTarget = '';
+      renderRoom();
+      showToast(`已以「${canonicalName}」加入房间`, 'success');
+    } catch (err) {
+      if (appState.roomId !== targetRoom) return;
+      if (err.code === 'ROOM_NOT_FOUND' || err.status === 404) {
+        showToast('该房间已不存在或已被删除', 'error');
+        leaveToHome();
+        return;
+      }
+      showToast(err.message, 'error');
+      const freshInput = document.getElementById('seatNicknameInput');
+      if (freshInput) {
+        freshInput.focus();
+        freshInput.select();
+      }
+    } finally {
+      appState.isSubmitting = false;
+    }
   } else if (btn.id === 'leaveRoomBtn') {
-    await runRoomAction('leave', {}, '已离开座位');
+    const prevRoom = appState.roomId;
+    const prevName = appState.playerName;
+    const ok = await runRoomAction('leave', {}, '已离开座位');
+    if (ok) {
+      forgetJoinedRoom(prevRoom);
+      appState.playerName = '';
+      appState.suggestedSeatName = prevName || appState.homeNickname;
+      appState.nameConflictNotice = '';
+      renderRoom();
+    }
   } else if (btn.id === 'fillBotsBtn') {
-    if (appState.isSubmitting) return;
+    if (appState.isSubmitting || !appState.roomId) return;
     const s = appState.roomState;
     if (!s) return;
-    const existing = new Set(s.players.map((p) => p.name));
+    const targetRoom = appState.roomId;
+    const reqSeq = ++appState.latestStateSeq;
+    const takenKeys = new Set(s.players.map((p) => normalizePlayerKey(p.name)));
     let idx = 1;
+    let addedAny = false;
     appState.isSubmitting = true;
     try {
       let currentCount = s.playerCount;
-      while (currentCount < 5) {
+      while (currentCount < 5 && idx <= 50) {
+        if (appState.roomId !== targetRoom || reqSeq !== appState.latestStateSeq) return;
         const candidate = `玩家${idx}`;
         idx += 1;
-        if (existing.has(candidate)) continue;
-        existing.add(candidate);
-        const res = await apiFetch(`/api/rooms/${encodeURIComponent(appState.roomId)}/join`, {
-          method: 'POST',
-          body: { player: candidate },
-        });
-        appState.roomState = res.state;
-        currentCount = res.state.playerCount;
+        const candidateKey = normalizePlayerKey(candidate);
+        if (takenKeys.has(candidateKey)) continue;
+        try {
+          const res = await apiFetch(`/api/rooms/${encodeURIComponent(targetRoom)}/join`, {
+            method: 'POST',
+            body: { player: candidate },
+          });
+          if (appState.roomId !== targetRoom || reqSeq !== appState.latestStateSeq) return;
+          addedAny = true;
+          takenKeys.add(candidateKey);
+          appState.roomState = res.state;
+          currentCount = res.state.playerCount;
+        } catch (joinErr) {
+          if (appState.roomId !== targetRoom || reqSeq !== appState.latestStateSeq) return;
+          if (joinErr.code === 'DUPLICATE_PLAYER_NAME') {
+            takenKeys.add(candidateKey);
+            continue;
+          }
+          throw joinErr;
+        }
       }
-      appState.latestStateSeq += 1;
+      if (appState.roomId !== targetRoom || reqSeq !== appState.latestStateSeq) return;
       renderRoom();
       showToast('已补齐至 5 名玩家', 'success');
     } catch (err) {
+      if (appState.roomId !== targetRoom || reqSeq !== appState.latestStateSeq) return;
+      if (err.code === 'ROOM_NOT_FOUND' || err.status === 404) {
+        showToast('该房间已不存在或已被删除', 'error');
+        leaveToHome();
+        return;
+      }
+      if (addedAny) renderRoom();
       showToast(err.message, 'error');
     } finally {
       appState.isSubmitting = false;
     }
   } else if (btn.id === 'startGameBtn') {
-    appState.showIdentity = false;
     appState.judgeConfirmed = false;
     el.judgeModal.classList.add('hidden');
-    await runRoomAction('start', {}, '游戏已开始，点击“显示我的身份”查看角色');
+    const isSeated = Boolean(appState.roomState?.players?.some((p) => p.name === appState.playerName));
+    await runRoomAction(
+      'start',
+      {},
+      isSeated ? '游戏已开始，已展示你的秘密身份（可随时点击“隐藏身份”防窥）' : '游戏已开始'
+    );
   } else if (btn.classList.contains('team-member-btn')) {
     const name = btn.dataset.player;
     const reqSize = appState.roomState?.requiredTeamSize || 0;
@@ -1306,12 +1738,26 @@ document.getElementById('historyTabGroup').addEventListener('click', (e) => {
 });
 
 el.openJudgeBtn.addEventListener('click', () => {
+  if (el.roomMoreMenu) el.roomMoreMenu.open = false;
   el.judgeModal.classList.remove('hidden');
   if (appState.judgeConfirmed) {
     loadJudgeView();
   } else {
     el.judgeModalWarning.classList.remove('hidden');
     el.judgeModalContent.classList.add('hidden');
+  }
+});
+
+if (el.openRulesInRoomBtn) {
+  el.openRulesInRoomBtn.addEventListener('click', () => {
+    if (el.roomMoreMenu) el.roomMoreMenu.open = false;
+    openRulesModal('roles');
+  });
+}
+
+document.addEventListener('click', (e) => {
+  if (el.roomMoreMenu && el.roomMoreMenu.open && !el.roomMoreMenu.contains(e.target)) {
+    el.roomMoreMenu.open = false;
   }
 });
 
@@ -1367,6 +1813,7 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (!el.rulesModal.classList.contains('hidden')) closeRulesModal();
     if (!el.judgeModal.classList.contains('hidden')) el.judgeModal.classList.add('hidden');
+    if (el.roomMoreMenu && el.roomMoreMenu.open) el.roomMoreMenu.open = false;
   }
 });
 
@@ -1390,8 +1837,9 @@ document.addEventListener('visibilitychange', () => {
   const params = new URLSearchParams(window.location.search);
   const initialRoom = params.get('room');
   if (initialRoom) {
-    const hasSavedNickname = Boolean(localStorage.getItem(STORAGE_NICKNAME_KEY));
-    enterRoom(initialRoom, hasSavedNickname);
+    const cleanInitRoom = initialRoom.trim().toUpperCase();
+    const isOwner = Boolean(getJoinedRooms()[cleanInitRoom]);
+    enterRoom(cleanInitRoom, { autoJoin: false, fromInvite: !isOwner });
   } else {
     loadRoomsList();
   }

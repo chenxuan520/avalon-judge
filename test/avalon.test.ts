@@ -127,23 +127,133 @@ describe('Avalon rules & adjudicator', () => {
     expect(invalidPub5.plannedRoles).toEqual([]);
   });
 
-  it('enforces lobby join/leave/config rules and auto-switches mode on role edit', () => {
+  it('enforces lobby join/leave/config rules, strict unique names, and auto-switches mode on role edit', () => {
     const state = createRoomState('TEST1', { host: 'Alice' });
     expect(state.host).toBe('Alice');
-    // Idempotent join in lobby
-    joinPlayer(state, 'Alice');
+
+    for (const dup of ['Alice', 'alice', 'ALICE', 'Ａｌｉｃｅ', ' Alice ', 'Alice\u200B']) {
+      try {
+        joinPlayer(state, dup);
+        expect.unreachable(`Duplicate name "${dup}" should throw`);
+      } catch (err) {
+        expect(err).toBeInstanceOf(AvalonError);
+        expect((err as AvalonError).status).toBe(409);
+        expect((err as AvalonError).code).toBe('DUPLICATE_PLAYER_NAME');
+      }
+    }
     expect(state.players).toHaveLength(1);
+
+    // Pure zero-width name is rejected as empty (400 INVALID_PLAYER_NAME)
+    try {
+      joinPlayer(state, '\u200B\u200D');
+      expect.unreachable('Zero-width empty name should throw');
+    } catch (err) {
+      expect(err).toBeInstanceOf(AvalonError);
+      expect((err as AvalonError).status).toBe(400);
+      expect((err as AvalonError).code).toBe('INVALID_PLAYER_NAME');
+    }
+
+    // Multi-space & full-width digits collide with canonical spaced nickname
+    joinPlayer(state, '玩家 1');
+    for (const dupSpaced of ['玩家  1', '玩家 １']) {
+      try {
+        joinPlayer(state, dupSpaced);
+        expect.unreachable(`Duplicate spaced name "${dupSpaced}" should throw`);
+      } catch (err) {
+        expect(err).toBeInstanceOf(AvalonError);
+        expect((err as AvalonError).status).toBe(409);
+        expect((err as AvalonError).code).toBe('DUPLICATE_PLAYER_NAME');
+      }
+    }
+    leavePlayer(state, '玩家 1');
+
+    // Full-width digit without space collides with half-width digit without space
+    joinPlayer(state, '玩家1');
+    for (const dupDigit of ['玩家１', '玩家\u200B1']) {
+      try {
+        joinPlayer(state, dupDigit);
+        expect.unreachable(`Duplicate digit name "${dupDigit}" should throw`);
+      } catch (err) {
+        expect(err).toBeInstanceOf(AvalonError);
+        expect((err as AvalonError).status).toBe(409);
+        expect((err as AvalonError).code).toBe('DUPLICATE_PLAYER_NAME');
+      }
+    }
+    leavePlayer(state, '玩家1');
 
     joinPlayer(state, 'Bob');
     leavePlayer(state, 'Alice');
     expect(state.host).toBe('Bob');
     expect(state.players).toHaveLength(1);
 
+    // Freed name can rejoin after leaving
+    joinPlayer(state, 'Alice');
+    expect(state.players).toHaveLength(2);
+
     updateConfig(state, { mordred: true });
     expect(state.config.mode).toBe('custom');
     expect(state.config.mordred).toBe(true);
 
     expect(() => startGame(state)).toThrow(AvalonError);
+  });
+
+  it('enforces simultaneous blind team voting and secret quest voting with zero pre-reveal leaks', () => {
+    const state = makeStartedRoom(5, undefined, 'blind-vote-seed');
+    const leader = getLeaderName(state);
+    const team = state.players.slice(0, 2).map((p) => p.name);
+    proposeTeam(state, leader, team);
+    expect(state.phase).toBe('team_vote');
+
+    // Submit 4 of 5 votes
+    submitTeamVote(state, 'P1', true);
+    submitTeamVote(state, 'P2', false);
+    submitTeamVote(state, 'P3', true);
+    submitTeamVote(state, 'P4', false);
+
+    expect(state.phase).toBe('team_vote');
+    expect(state.proposalHistory).toHaveLength(0);
+
+    // P1 sees ONLY their own locked vote, zero reveal of P2/P3/P4's choices
+    const p1Pub = buildPublicView(state, 'P1');
+    expect(p1Pub.phase).toBe('team_vote');
+    expect(p1Pub.proposalHistory).toHaveLength(0);
+    expect(p1Pub.teamVoteProgress.votedCount).toBe(4);
+    expect(p1Pub.privateView?.myTeamVote).toBe(true);
+    expect('teamVotes' in (p1Pub as unknown as Record<string, unknown>)).toBe(false);
+    expect(buildPublicView(state, 'P1\u200B').privateView?.myTeamVote).toBe(true);
+
+    // P5 (unvoted) sees myTeamVote: null and zero proposalHistory
+    const p5Pub = buildPublicView(state, 'P5');
+    expect(p5Pub.proposalHistory).toHaveLength(0);
+    expect(p5Pub.privateView?.myTeamVote).toBeNull();
+
+    // 5th vote triggers simultaneous reveal
+    submitTeamVote(state, 'P5', true);
+    expect(state.phase).toBe('quest_vote');
+    expect(state.proposalHistory).toHaveLength(1);
+    expect(state.proposalHistory[0].votes).toEqual({
+      P1: true,
+      P2: false,
+      P3: true,
+      P4: false,
+      P5: true,
+    });
+    expect(state.events[state.events.length - 1].message).toContain('赞成：P1、P3、P5｜反对：P2、P4');
+
+    // In quest_vote, 1st team member sees only own myQuestVote; 2nd sees null; no questHistory yet
+    submitQuestVote(state, team[0], true);
+    const m1Pub = buildPublicView(state, team[0]);
+    const m2Pub = buildPublicView(state, team[1]);
+    expect(m1Pub.questHistory).toHaveLength(0);
+    expect(m1Pub.privateView?.myQuestVote).toBe(true);
+    expect(m2Pub.privateView?.myQuestVote).toBeNull();
+
+    // Even after quest completes, public questHistory contains counts only without votesByPlayer
+    const evilOnTeam = state.players.find((p) => p.name === team[1])!;
+    submitQuestVote(state, evilOnTeam.name, evilOnTeam.alignment === 'good');
+    const resolvedPub = buildPublicView(state, team[0]);
+    expect(resolvedPub.questHistory).toHaveLength(1);
+    expect('votesByPlayer' in (resolvedPub.questHistory[0] as unknown as Record<string, unknown>)).toBe(false);
   });
 
   it('computes accurate night vision sorted by seat without leaking role order', () => {
@@ -242,17 +352,24 @@ describe('Avalon rules & adjudicator', () => {
       expect(state.phase).toBe('team_select');
       expect(state.rejectTrack).toBe(reject);
       expect(state.proposalHistory[reject - 1].approved).toBe(false);
+      const lastEvent = state.events[state.events.length - 1];
+      expect(lastEvent.type).toBe('team_vote_rejected');
+      expect(lastEvent.message).toContain(`赞成：${state.players[0].name}、${state.players[1].name}、${state.players[2].name}`);
+      expect(lastEvent.message).toContain(`反对：${state.players[3].name}、${state.players[4].name}、${state.players[5].name}`);
     }
 
-    // 5th consecutive rejection -> Evil wins immediately and clears proposedTeam
+    // 5th consecutive rejection (unanimous reject) -> Evil wins immediately and clears proposedTeam
     const fifthLeader = getLeaderName(state);
     proposeTeam(state, fifthLeader, ['P1', 'P2']);
-    rejectCurrentProposal(state);
+    for (const p of state.players) {
+      submitTeamVote(state, p.name, false);
+    }
     expect(state.phase).toBe('finished');
     expect(state.winner).toBe('evil');
     expect(state.winReason).toBe('five_rejections');
     expect(state.proposedTeam).toEqual([]);
     expect(buildPublicView(state).players.every((p) => !p.isOnProposedTeam)).toBe(true);
+    expect(state.events[state.events.length - 1].message).toContain('赞成：无｜反对：P1、P2、P3、P4、P5、P6');
 
     // No-op config update does not bump version or log event
     const cfgRoom = createRoomState('CFG1');
@@ -271,6 +388,9 @@ describe('Avalon rules & adjudicator', () => {
     proposeTeam(state, getLeaderName(state), [goodPlayer.name, evilPlayer.name]);
     approveCurrentProposal(state);
     expect(state.phase).toBe('quest_vote');
+    const approveEvent = state.events[state.events.length - 1];
+    expect(approveEvent.type).toBe('team_vote_passed');
+    expect(approveEvent.message).toContain('反对：无');
 
     // Good player CANNOT play Fail (400 GOOD_MUST_SUCCEED)
     try {

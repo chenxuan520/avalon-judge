@@ -147,6 +147,8 @@ export interface PrivateView {
   description: string;
   vision: VisionTarget[];
   ladyResults: LadyInspection[];
+  myTeamVote: boolean | null;
+  myQuestVote: boolean | null;
 }
 
 export interface QuestPlanItem {
@@ -378,14 +380,23 @@ export function normalizePlayerName(name: unknown): string {
   if (typeof name !== 'string') {
     throw new AvalonError(400, 'INVALID_PLAYER_NAME', '玩家昵称必须是字符串');
   }
-  const trimmed = name.trim();
-  if (!trimmed) {
+  const trimmed = name.replace(/[\u200B\u200C\uFEFF]/g, '').trim();
+  if (!trimmed || !trimmed.replace(/\u200D/g, '').trim()) {
     throw new AvalonError(400, 'INVALID_PLAYER_NAME', '玩家昵称不能为空');
   }
   if (trimmed.length > 24) {
     throw new AvalonError(400, 'INVALID_PLAYER_NAME', '玩家昵称不能超过 24 个字符');
   }
   return trimmed;
+}
+
+export function normalizePlayerKey(name: string): string {
+  return name
+    .normalize('NFKC')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
 }
 
 export function defaultAutoRoles(playerCount: number): Role[] {
@@ -604,8 +615,14 @@ export function joinPlayer(state: RoomState, name: unknown, now = Date.now()): R
   if (state.phase !== 'lobby') {
     throw new AvalonError(409, 'GAME_ALREADY_STARTED', '游戏已经开始，当前阶段无法加入新玩家');
   }
-  if (state.players.some((p) => p.name === cleanName)) {
-    return state;
+  const cleanKey = normalizePlayerKey(cleanName);
+  const duplicate = state.players.find((p) => normalizePlayerKey(p.name) === cleanKey);
+  if (duplicate) {
+    const msg =
+      duplicate.name === cleanName
+        ? `昵称「${cleanName}」已被使用，请更换一个不同的昵称`
+        : `昵称「${cleanName}」与房间内玩家「${duplicate.name}」重名，请更换一个不同的昵称`;
+    throw new AvalonError(409, 'DUPLICATE_PLAYER_NAME', msg);
   }
   if (state.players.length >= 10) {
     throw new AvalonError(409, 'ROOM_FULL', '房间已满（最多支持 10 名玩家）');
@@ -718,6 +735,9 @@ export function startGame(
   const n = state.players.length;
   if (n < 5 || n > 10) {
     throw new AvalonError(400, 'INVALID_PLAYER_COUNT', `阿瓦隆需要 5 至 10 名玩家才能开局（当前 ${n} 人）`);
+  }
+  if (new Set(state.players.map((p) => normalizePlayerKey(p.name))).size !== n) {
+    throw new AvalonError(409, 'DUPLICATE_PLAYER_NAME', '房间内存在重复昵称，无法开始游戏');
   }
 
   const roles = buildRolePool(n, state.config);
@@ -832,6 +852,14 @@ export function computePrivateView(state: RoomState, playerName: string): Privat
     description: meta.description,
     vision,
     ladyResults: state.ladyInspections.filter((item) => item.inspector === player.name),
+    myTeamVote:
+      state.phase === 'team_vote' && Object.prototype.hasOwnProperty.call(state.teamVotes, player.name)
+        ? state.teamVotes[player.name]
+        : null,
+    myQuestVote:
+      state.phase === 'quest_vote' && Object.prototype.hasOwnProperty.call(state.questVotes, player.name)
+        ? state.questVotes[player.name]
+        : null,
   };
 }
 
@@ -904,13 +932,24 @@ export function submitTeamVote(
   if (Object.keys(state.teamVotes).length === state.players.length) {
     let approveCount = 0;
     let rejectCount = 0;
+    const approveNames: string[] = [];
+    const rejectNames: string[] = [];
     const orderedVotes: Record<string, boolean> = {};
     for (const p of state.players) {
       const vote = state.teamVotes[p.name];
       orderedVotes[p.name] = vote;
-      if (vote) approveCount += 1;
-      else rejectCount += 1;
+      if (vote) {
+        approveCount += 1;
+        approveNames.push(p.name);
+      } else {
+        rejectCount += 1;
+        rejectNames.push(p.name);
+      }
     }
+
+    const voteDetail = `赞成：${approveNames.length ? approveNames.join('、') : '无'}｜反对：${
+      rejectNames.length ? rejectNames.join('、') : '无'
+    }`;
 
     const approved = approveCount > state.players.length / 2;
     const proposalNumber =
@@ -936,7 +975,7 @@ export function submitTeamVote(
       addEvent(
         state,
         'team_vote_passed',
-        `组队投票通过（${approveCount} 赞成 / ${rejectCount} 反对）！任务小队 [${state.proposedTeam.join('、')}] 开始执行第 ${state.questNumber} 轮任务`,
+        `组队投票通过（${approveCount} 赞成 / ${rejectCount} 反对；${voteDetail}）！任务小队 [${state.proposedTeam.join('、')}] 开始执行第 ${state.questNumber} 轮任务`,
         now
       );
     } else {
@@ -950,7 +989,7 @@ export function submitTeamVote(
         addEvent(
           state,
           'five_rejections',
-          `组队投票未通过（${approveCount} 赞成 / ${rejectCount} 反对），连续流局达到 5 次，坏人阵营直接获胜！`,
+          `组队投票未通过（${approveCount} 赞成 / ${rejectCount} 反对；${voteDetail}），连续流局达到 5 次，坏人阵营直接获胜！`,
           now
         );
       } else {
@@ -962,7 +1001,7 @@ export function submitTeamVote(
         addEvent(
           state,
           'team_vote_rejected',
-          `组队投票未通过（${approveCount} 赞成 / ${rejectCount} 反对，连续流局 ${state.rejectTrack}/5），队长顺延至「${nextLeader}」`,
+          `组队投票未通过（${approveCount} 赞成 / ${rejectCount} 反对；${voteDetail}，连续流局 ${state.rejectTrack}/5），队长顺延至「${nextLeader}」`,
           now
         );
       }
@@ -1317,9 +1356,9 @@ export function buildPublicView(state: RoomState, viewerName?: string): PublicVi
       : null;
 
   let privateView: PrivateView | null = null;
-  if (viewerName && viewerName.trim()) {
-    const cleanViewer = viewerName.trim();
-    if (state.players.some((p) => p.name === cleanViewer) && state.phase !== 'lobby') {
+  if (viewerName) {
+    const cleanViewer = viewerName.replace(/[\u200B\u200C\uFEFF]/g, '').trim();
+    if (cleanViewer && state.players.some((p) => p.name === cleanViewer) && state.phase !== 'lobby') {
       privateView = computePrivateView(state, cleanViewer);
     }
   }

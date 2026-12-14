@@ -216,7 +216,12 @@ export function buildDocsPayload(origin: string) {
         path: '/api/rooms/:roomId/judge',
         desc: '裁判上帝视角（返回全场身份、实时投票与历史任务出票详情）',
       },
-      { method: 'POST', path: '/api/rooms/:roomId/join', body: { player: '昵称' }, desc: '加入房间（5-10人）' },
+      {
+        method: 'POST',
+        path: '/api/rooms/:roomId/join',
+        body: { player: '昵称' },
+        desc: '加入房间（5-10人，严格同房异名；大小写/全半角重复返回 409 DUPLICATE_PLAYER_NAME）',
+      },
       { method: 'POST', path: '/api/rooms/:roomId/leave', body: { player: '昵称' }, desc: '离开房间（仅等待阶段）' },
       {
         method: 'POST',
@@ -240,7 +245,7 @@ export function buildDocsPayload(origin: string) {
         method: 'POST',
         path: '/api/rooms/:roomId/vote',
         body: { player: '昵称', approve: true },
-        desc: '全员投票是否同意出队（支持 approve: boolean 或 vote: "approve"|"reject"）',
+        desc: '全员同步暗投是否同意出队（全员投完前彼此不可见，全部投票后统一亮票裁决；支持 approve: boolean 或 vote: "approve"|"reject"）',
       },
       {
         method: 'POST',

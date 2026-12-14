@@ -133,14 +133,17 @@ function normalizePlayerName(name) {
   if (typeof name !== "string") {
     throw new AvalonError(400, "INVALID_PLAYER_NAME", "\u73A9\u5BB6\u6635\u79F0\u5FC5\u987B\u662F\u5B57\u7B26\u4E32");
   }
-  const trimmed = name.trim();
-  if (!trimmed) {
+  const trimmed = name.replace(/[\u200B\u200C\uFEFF]/g, "").trim();
+  if (!trimmed || !trimmed.replace(/\u200D/g, "").trim()) {
     throw new AvalonError(400, "INVALID_PLAYER_NAME", "\u73A9\u5BB6\u6635\u79F0\u4E0D\u80FD\u4E3A\u7A7A");
   }
   if (trimmed.length > 24) {
     throw new AvalonError(400, "INVALID_PLAYER_NAME", "\u73A9\u5BB6\u6635\u79F0\u4E0D\u80FD\u8D85\u8FC7 24 \u4E2A\u5B57\u7B26");
   }
   return trimmed;
+}
+function normalizePlayerKey(name) {
+  return name.normalize("NFKC").replace(/[\u200B-\u200D\uFEFF]/g, "").trim().replace(/\s+/g, " ").toLowerCase();
 }
 function defaultAutoRoles(playerCount) {
   switch (playerCount) {
@@ -337,8 +340,11 @@ function joinPlayer(state, name, now = Date.now()) {
   if (state.phase !== "lobby") {
     throw new AvalonError(409, "GAME_ALREADY_STARTED", "\u6E38\u620F\u5DF2\u7ECF\u5F00\u59CB\uFF0C\u5F53\u524D\u9636\u6BB5\u65E0\u6CD5\u52A0\u5165\u65B0\u73A9\u5BB6");
   }
-  if (state.players.some((p) => p.name === cleanName)) {
-    return state;
+  const cleanKey = normalizePlayerKey(cleanName);
+  const duplicate = state.players.find((p) => normalizePlayerKey(p.name) === cleanKey);
+  if (duplicate) {
+    const msg = duplicate.name === cleanName ? `\u6635\u79F0\u300C${cleanName}\u300D\u5DF2\u88AB\u4F7F\u7528\uFF0C\u8BF7\u66F4\u6362\u4E00\u4E2A\u4E0D\u540C\u7684\u6635\u79F0` : `\u6635\u79F0\u300C${cleanName}\u300D\u4E0E\u623F\u95F4\u5185\u73A9\u5BB6\u300C${duplicate.name}\u300D\u91CD\u540D\uFF0C\u8BF7\u66F4\u6362\u4E00\u4E2A\u4E0D\u540C\u7684\u6635\u79F0`;
+    throw new AvalonError(409, "DUPLICATE_PLAYER_NAME", msg);
   }
   if (state.players.length >= 10) {
     throw new AvalonError(409, "ROOM_FULL", "\u623F\u95F4\u5DF2\u6EE1\uFF08\u6700\u591A\u652F\u6301 10 \u540D\u73A9\u5BB6\uFF09");
@@ -428,6 +434,9 @@ function startGame(state, options) {
   const n = state.players.length;
   if (n < 5 || n > 10) {
     throw new AvalonError(400, "INVALID_PLAYER_COUNT", `\u963F\u74E6\u9686\u9700\u8981 5 \u81F3 10 \u540D\u73A9\u5BB6\u624D\u80FD\u5F00\u5C40\uFF08\u5F53\u524D ${n} \u4EBA\uFF09`);
+  }
+  if (new Set(state.players.map((p) => normalizePlayerKey(p.name))).size !== n) {
+    throw new AvalonError(409, "DUPLICATE_PLAYER_NAME", "\u623F\u95F4\u5185\u5B58\u5728\u91CD\u590D\u6635\u79F0\uFF0C\u65E0\u6CD5\u5F00\u59CB\u6E38\u620F");
   }
   const roles = buildRolePool(n, state.config);
   const rng = createRng(options?.seed);
@@ -529,7 +538,9 @@ function computePrivateView(state, playerName) {
     alignmentName: meta.alignmentName,
     description: meta.description,
     vision,
-    ladyResults: state.ladyInspections.filter((item) => item.inspector === player.name)
+    ladyResults: state.ladyInspections.filter((item) => item.inspector === player.name),
+    myTeamVote: state.phase === "team_vote" && Object.prototype.hasOwnProperty.call(state.teamVotes, player.name) ? state.teamVotes[player.name] : null,
+    myQuestVote: state.phase === "quest_vote" && Object.prototype.hasOwnProperty.call(state.questVotes, player.name) ? state.questVotes[player.name] : null
   };
 }
 function proposeTeam(state, playerName, teamInput, now = Date.now()) {
@@ -586,13 +597,21 @@ function submitTeamVote(state, playerName, approve, now = Date.now()) {
   if (Object.keys(state.teamVotes).length === state.players.length) {
     let approveCount = 0;
     let rejectCount = 0;
+    const approveNames = [];
+    const rejectNames = [];
     const orderedVotes = {};
     for (const p of state.players) {
       const vote = state.teamVotes[p.name];
       orderedVotes[p.name] = vote;
-      if (vote) approveCount += 1;
-      else rejectCount += 1;
+      if (vote) {
+        approveCount += 1;
+        approveNames.push(p.name);
+      } else {
+        rejectCount += 1;
+        rejectNames.push(p.name);
+      }
     }
+    const voteDetail = `\u8D5E\u6210\uFF1A${approveNames.length ? approveNames.join("\u3001") : "\u65E0"}\uFF5C\u53CD\u5BF9\uFF1A${rejectNames.length ? rejectNames.join("\u3001") : "\u65E0"}`;
     const approved = approveCount > state.players.length / 2;
     const proposalNumber = state.proposalHistory.filter((item) => item.questNumber === state.questNumber).length + 1;
     const leaderName = state.players[state.leaderIndex].name;
@@ -614,7 +633,7 @@ function submitTeamVote(state, playerName, approve, now = Date.now()) {
       addEvent(
         state,
         "team_vote_passed",
-        `\u7EC4\u961F\u6295\u7968\u901A\u8FC7\uFF08${approveCount} \u8D5E\u6210 / ${rejectCount} \u53CD\u5BF9\uFF09\uFF01\u4EFB\u52A1\u5C0F\u961F [${state.proposedTeam.join("\u3001")}] \u5F00\u59CB\u6267\u884C\u7B2C ${state.questNumber} \u8F6E\u4EFB\u52A1`,
+        `\u7EC4\u961F\u6295\u7968\u901A\u8FC7\uFF08${approveCount} \u8D5E\u6210 / ${rejectCount} \u53CD\u5BF9\uFF1B${voteDetail}\uFF09\uFF01\u4EFB\u52A1\u5C0F\u961F [${state.proposedTeam.join("\u3001")}] \u5F00\u59CB\u6267\u884C\u7B2C ${state.questNumber} \u8F6E\u4EFB\u52A1`,
         now
       );
     } else {
@@ -628,7 +647,7 @@ function submitTeamVote(state, playerName, approve, now = Date.now()) {
         addEvent(
           state,
           "five_rejections",
-          `\u7EC4\u961F\u6295\u7968\u672A\u901A\u8FC7\uFF08${approveCount} \u8D5E\u6210 / ${rejectCount} \u53CD\u5BF9\uFF09\uFF0C\u8FDE\u7EED\u6D41\u5C40\u8FBE\u5230 5 \u6B21\uFF0C\u574F\u4EBA\u9635\u8425\u76F4\u63A5\u83B7\u80DC\uFF01`,
+          `\u7EC4\u961F\u6295\u7968\u672A\u901A\u8FC7\uFF08${approveCount} \u8D5E\u6210 / ${rejectCount} \u53CD\u5BF9\uFF1B${voteDetail}\uFF09\uFF0C\u8FDE\u7EED\u6D41\u5C40\u8FBE\u5230 5 \u6B21\uFF0C\u574F\u4EBA\u9635\u8425\u76F4\u63A5\u83B7\u80DC\uFF01`,
           now
         );
       } else {
@@ -640,7 +659,7 @@ function submitTeamVote(state, playerName, approve, now = Date.now()) {
         addEvent(
           state,
           "team_vote_rejected",
-          `\u7EC4\u961F\u6295\u7968\u672A\u901A\u8FC7\uFF08${approveCount} \u8D5E\u6210 / ${rejectCount} \u53CD\u5BF9\uFF0C\u8FDE\u7EED\u6D41\u5C40 ${state.rejectTrack}/5\uFF09\uFF0C\u961F\u957F\u987A\u5EF6\u81F3\u300C${nextLeader}\u300D`,
+          `\u7EC4\u961F\u6295\u7968\u672A\u901A\u8FC7\uFF08${approveCount} \u8D5E\u6210 / ${rejectCount} \u53CD\u5BF9\uFF1B${voteDetail}\uFF0C\u8FDE\u7EED\u6D41\u5C40 ${state.rejectTrack}/5\uFF09\uFF0C\u961F\u957F\u987A\u5EF6\u81F3\u300C${nextLeader}\u300D`,
           now
         );
       }
@@ -923,9 +942,9 @@ function buildPublicView(state, viewerName) {
   const ladyEligibleTargets = state.phase === "lady_inspect" && state.ladyHolder ? state.players.filter((p) => p.name !== state.ladyHolder && !state.ladyHistoryHolders.includes(p.name)).map((p) => p.name) : [];
   const assassinPlayer = state.phase === "assassinate" || isFinished ? state.players.find((p) => p.role === "assassin")?.name ?? null : null;
   let privateView = null;
-  if (viewerName && viewerName.trim()) {
-    const cleanViewer = viewerName.trim();
-    if (state.players.some((p) => p.name === cleanViewer) && state.phase !== "lobby") {
+  if (viewerName) {
+    const cleanViewer = viewerName.replace(/[\u200B\u200C\uFEFF]/g, "").trim();
+    if (cleanViewer && state.players.some((p) => p.name === cleanViewer) && state.phase !== "lobby") {
       privateView = computePrivateView(state, cleanViewer);
     }
   }
@@ -1191,7 +1210,12 @@ function buildDocsPayload(origin) {
         path: "/api/rooms/:roomId/judge",
         desc: "\u88C1\u5224\u4E0A\u5E1D\u89C6\u89D2\uFF08\u8FD4\u56DE\u5168\u573A\u8EAB\u4EFD\u3001\u5B9E\u65F6\u6295\u7968\u4E0E\u5386\u53F2\u4EFB\u52A1\u51FA\u7968\u8BE6\u60C5\uFF09"
       },
-      { method: "POST", path: "/api/rooms/:roomId/join", body: { player: "\u6635\u79F0" }, desc: "\u52A0\u5165\u623F\u95F4\uFF085-10\u4EBA\uFF09" },
+      {
+        method: "POST",
+        path: "/api/rooms/:roomId/join",
+        body: { player: "\u6635\u79F0" },
+        desc: "\u52A0\u5165\u623F\u95F4\uFF085-10\u4EBA\uFF0C\u4E25\u683C\u540C\u623F\u5F02\u540D\uFF1B\u5927\u5C0F\u5199/\u5168\u534A\u89D2\u91CD\u590D\u8FD4\u56DE 409 DUPLICATE_PLAYER_NAME\uFF09"
+      },
       { method: "POST", path: "/api/rooms/:roomId/leave", body: { player: "\u6635\u79F0" }, desc: "\u79BB\u5F00\u623F\u95F4\uFF08\u4EC5\u7B49\u5F85\u9636\u6BB5\uFF09" },
       {
         method: "POST",
@@ -1215,7 +1239,7 @@ function buildDocsPayload(origin) {
         method: "POST",
         path: "/api/rooms/:roomId/vote",
         body: { player: "\u6635\u79F0", approve: true },
-        desc: '\u5168\u5458\u6295\u7968\u662F\u5426\u540C\u610F\u51FA\u961F\uFF08\u652F\u6301 approve: boolean \u6216 vote: "approve"|"reject"\uFF09'
+        desc: '\u5168\u5458\u540C\u6B65\u6697\u6295\u662F\u5426\u540C\u610F\u51FA\u961F\uFF08\u5168\u5458\u6295\u5B8C\u524D\u5F7C\u6B64\u4E0D\u53EF\u89C1\uFF0C\u5168\u90E8\u6295\u7968\u540E\u7EDF\u4E00\u4EAE\u7968\u88C1\u51B3\uFF1B\u652F\u6301 approve: boolean \u6216 vote: "approve"|"reject"\uFF09'
       },
       {
         method: "POST",

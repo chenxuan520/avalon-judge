@@ -12,17 +12,13 @@
   <div class="bg-orb orb-2"></div>
 
   <div class="app-shell">
-    <header class="site-header">
+    <header id="siteHeader" class="site-header">
       <div class="brand">
-        <span class="brand-crest" aria-hidden="true">⚔️</span>
-        <div>
-          <h1>阿瓦隆服务端审判台</h1>
-          <p class="brand-sub">纯 HTTP 短连接 · 无鉴权即连 · 严格规则自动裁决</p>
-        </div>
+        <span class="brand-crest" aria-hidden="true">AV</span>
+        <h1>阿瓦隆服务端审判台</h1>
       </div>
       <div class="header-meta">
-        <button id="openRulesBtn" class="btn btn-secondary btn-sm" type="button">📖 角色与规则说明</button>
-        <span class="pill pill-muted" id="transportBadge">HTTP REST · 无长连接</span>
+        <button id="openRulesBtn" class="btn btn-secondary btn-sm" type="button">角色与规则</button>
       </div>
     </header>
 
@@ -34,10 +30,14 @@
         <section class="card hero-card">
           <div class="card-header">
             <h2>快速连接房间</h2>
-            <span class="pill pill-gold">5–10 人标准局</span>
+            <div class="header-badges">
+              <span class="pill pill-gold">5–10 人</span>
+              <button id="openRulesFromHomeBtn" class="btn btn-ghost btn-sm" type="button">规则表</button>
+            </div>
           </div>
+
           <div class="form-group">
-            <label for="nicknameInput">你的玩家昵称</label>
+            <label for="nicknameInput">你的昵称</label>
             <input
               id="nicknameInput"
               type="text"
@@ -47,20 +47,8 @@
             />
           </div>
 
-          <div class="divider-label">创建新房间</div>
-          <div class="inline-row">
-            <input
-              id="customRoomIdInput"
-              type="text"
-              maxlength="24"
-              placeholder="可选：自定义房间号（留空随机生成）"
-              autocomplete="off"
-            />
-            <button id="createRoomBtn" class="btn btn-primary" type="button">创建房间</button>
-          </div>
-
           <div class="divider-label">加入已有房间</div>
-          <div class="inline-row">
+          <div class="inline-row compact-inline">
             <input
               id="joinRoomIdInput"
               type="text"
@@ -68,14 +56,26 @@
               placeholder="输入房间号，例如 AB3CD"
               autocomplete="off"
             />
-            <button id="joinRoomBtn" class="btn btn-secondary" type="button">加入房间</button>
+            <button id="joinRoomBtn" class="btn btn-secondary" type="button">加入</button>
+          </div>
+
+          <div class="divider-label">创建新房间</div>
+          <div class="inline-row compact-inline">
+            <input
+              id="customRoomIdInput"
+              type="text"
+              maxlength="24"
+              placeholder="自定义房号（可留空）"
+              autocomplete="off"
+            />
+            <button id="createRoomBtn" class="btn btn-primary" type="button">创建房间</button>
           </div>
         </section>
 
         <section class="card">
           <div class="card-header">
             <h2>最近活跃房间</h2>
-            <button id="refreshRoomsBtn" class="btn btn-ghost btn-sm" type="button">刷新列表</button>
+            <button id="refreshRoomsBtn" class="btn btn-ghost btn-sm" type="button">刷新</button>
           </div>
           <div id="roomsList" class="rooms-list">
             <div class="empty-state">正在加载房间列表...</div>
@@ -83,46 +83,15 @@
         </section>
       </div>
 
-      <section class="card">
-        <div class="card-header">
-          <h2>角色分配与规则速览</h2>
-          <button id="openRulesFromHomeBtn" class="btn btn-secondary btn-sm" type="button">
-            查看完整角色图鉴与流程
-          </button>
-        </div>
-        <div class="quick-rules-grid">
-          <div class="quick-rule-box">
-            <strong>默认经典配比（5–10 人）</strong>
-            <p class="muted-text">
-              5人(3好2坏)：梅林、派西维尔、忠臣 ｜ 莫甘娜、刺客<br />
-              6人(4好2坏)：梅林、派西维尔、忠臣×2 ｜ 莫甘娜、刺客<br />
-              7人(4好3坏)：梅林、派西维尔、忠臣×2 ｜ 莫甘娜、刺客、奥伯伦<br />
-              8人(5好3坏)：梅林、派西维尔、忠臣×3 ｜ 莫甘娜、刺客、爪牙<br />
-              9人(6好3坏)：梅林、派西维尔、忠臣×4 ｜ 莫甘娜、刺客、莫德雷德<br />
-              10人(6好4坏)：梅林、派西维尔、忠臣×4 ｜ 莫甘娜、刺客、莫德雷德、奥伯伦
-            </p>
-          </div>
-          <div class="quick-rule-box">
-            <strong>开局发牌与审判核心</strong>
-            <p class="muted-text">
-              • 支持切换「自定义特殊角色」，必含梅林与刺客，其余空位自动由忠臣与爪牙补齐。<br />
-              • 开局使用加密随机洗牌分配角色并随机首任队长；若开启湖中女神，初始持有者为首任队长右侧玩家。<br />
-              • 好人阵营强制只能投任务成功；7人及以上第4轮需 2 张失败才判定任务失败；连续 5 次流局坏人直接获胜。
-            </p>
-          </div>
-        </div>
-      </section>
-
       <section class="card api-docs-card">
         <details id="apiDocsDetails">
           <summary class="docs-summary">
-            <span>HTTP API 接口说明（可直接用 curl / Python / 任意客户端直连）</span>
-            <span class="pill pill-muted">展开查看</span>
+            <span>HTTP API 接口与 curl 示例（无长连接 · CORS *）</span>
+            <span class="pill pill-muted">展开</span>
           </summary>
           <div class="docs-body">
             <p class="muted-text">
-              所有接口均开启 <code>CORS *</code>，无需登录或 Token，通过请求体或查询参数中的 <code>player</code> 昵称即可操作。
-              完整 JSON 文档：<a href="/api/docs" target="_blank" rel="noopener">/api/docs</a>
+              无需登录或 Token，通过请求中的 <code>player</code> 昵称标识身份。完整 JSON 文档：<a href="/api/docs" target="_blank" rel="noopener">/api/docs</a>
             </p>
             <pre class="code-block"><code># 1. 创建房间
 curl -X POST https://avalon.011203.xyz/api/rooms \
@@ -150,92 +119,98 @@ curl -X POST https://avalon.011203.xyz/api/rooms/ROOM1/assassinate -d '{"player"
 
     <!-- Room View -->
     <main id="roomView" class="view-section hidden">
-      <!-- Top Control Bar -->
-      <section class="card room-topbar">
+      <!-- 1. Sticky 48px Room Bar -->
+      <header class="card room-topbar">
         <div class="topbar-left">
-          <div class="room-code-badge">
-            <span class="label">房间</span>
+          <button id="backHomeBtn" class="btn-icon" type="button" aria-label="退出到大厅" title="退出到大厅">←</button>
+          <button id="copyInviteBtn" class="room-code-btn" type="button" title="点击复制邀请链接">
             <strong id="roomCodeText">-</strong>
-          </div>
-          <span class="pill pill-gold" id="phaseBadge">-</span>
-          <span class="pill pill-muted" id="playerCountBadge">0 人</span>
-          <button id="copyInviteBtn" class="btn btn-ghost btn-sm" type="button">复制邀请链接</button>
+            <span class="copy-glyph" aria-hidden="true">复制</span>
+          </button>
+          <span class="pill pill-muted compact-pill" id="playerCountBadge">0人</span>
         </div>
 
         <div class="topbar-right">
-          <label class="perspective-picker">
-            <span>切换视角</span>
-            <select id="perspectiveSelect"></select>
-          </label>
-          <label class="toggle-chip" title="开启后每 3 秒发一次普通 HTTP GET 请求拉取状态（页面隐藏时暂停）">
-            <input id="autoRefreshToggle" type="checkbox" checked />
-            <span>自动刷新 (3s)</span>
-          </label>
-          <button id="manualRefreshBtn" class="btn btn-secondary btn-sm" type="button">立即刷新</button>
-          <button id="openJudgeBtn" class="btn btn-ghost btn-sm" type="button">裁判上帝视角</button>
-          <button id="deleteCurrentRoomBtn" class="btn btn-danger btn-sm" type="button">删除房间</button>
-          <button id="backHomeBtn" class="btn btn-ghost btn-sm" type="button">退出到大厅</button>
+          <span id="currentPlayerBadge" class="current-player-badge is-spectator">-</span>
+          <details id="roomMoreMenu" class="more-menu">
+            <summary class="more-menu-trigger" aria-label="更多房间操作">⋯</summary>
+            <div class="more-menu-popover">
+              <div class="menu-perspective-box">
+                <label class="menu-section-label" for="perspectiveSelect">同机测试 · 切换视角</label>
+                <select id="perspectiveSelect" class="perspective-select menu-select" aria-label="切换玩家视角"></select>
+              </div>
+              <div class="menu-divider"></div>
+              <label class="menu-toggle-item" title="每 3 秒自动拉取状态（页面隐藏时暂停）">
+                <input id="autoRefreshToggle" type="checkbox" checked />
+                <span>自动刷新 (3s)</span>
+              </label>
+              <button id="manualRefreshBtn" class="menu-item" type="button">立即刷新状态</button>
+              <button id="openRulesInRoomBtn" class="menu-item" type="button">角色与规则说明</button>
+              <button id="openJudgeBtn" class="menu-item" type="button">裁判上帝视角</button>
+              <div class="menu-divider"></div>
+              <button id="deleteCurrentRoomBtn" class="menu-item menu-item-danger" type="button">删除房间</button>
+            </div>
+          </details>
         </div>
-      </section>
+      </header>
 
-      <!-- 5-Quest & Reject Track -->
-      <section class="card track-card">
+      <!-- 2. Compact Scoreboard + 5-Quest Strip -->
+      <section class="card board-strip">
         <div class="track-header">
-          <div>
-            <h2>任务进度与局势</h2>
-            <p class="muted-text" id="scoreSummaryText">好人 0 : 0 坏人</p>
-            <p class="muted-text planned-roles-inline hidden" id="inGameRolesText"></p>
+          <div class="score-line">
+            <strong id="scoreSummaryText" class="score-text">好人 0 : 0 坏人</strong>
+            <span class="pill pill-gold" id="phaseBadge">-</span>
           </div>
-          <div class="reject-track-wrap">
-            <span class="label">连续流局</span>
+          <div class="reject-track-wrap" title="连续流局 5 次坏人直接获胜">
+            <span class="label">流局</span>
             <div id="rejectTrackDots" class="reject-dots"></div>
-            <span id="rejectTrackText" class="reject-text">0 / 5</span>
+            <span id="rejectTrackText" class="reject-text">0/5</span>
           </div>
         </div>
+        <p class="muted-text planned-roles-inline hidden" id="inGameRolesText"></p>
         <div id="questTrack" class="quest-track"></div>
       </section>
 
+      <!-- 3. Priority-Ordered Body (Mobile: Identity Bar -> Hero Action -> Seats -> Vote Matrix) -->
       <div class="room-grid">
-        <!-- Left Column: Identity + Action Panel -->
         <div class="room-col-main">
-          <!-- Private Identity Card -->
+          <!-- Slim Private Identity Bar (expands on click) -->
           <section class="card identity-card" id="identityCard">
-            <div class="card-header">
-              <h2>我的秘密身份</h2>
-              <button id="toggleIdentityBtn" class="btn btn-secondary btn-sm" type="button">
-                点击显示我的身份
-              </button>
+            <div class="identity-head" id="identityHeadBar">
+              <span id="identitySummary" class="identity-summary">我的秘密身份</span>
+              <button id="toggleIdentityBtn" class="btn btn-secondary btn-sm" type="button">点击显示</button>
             </div>
-            <div id="identityBody" class="identity-body"></div>
+            <div id="identityBody" class="identity-body hidden"></div>
           </section>
 
-          <!-- Phase Action Panel -->
+          <!-- Hero Action Card -->
           <section class="card action-card">
             <div class="card-header">
               <h2 id="actionTitle">当前操作</h2>
-              <span class="muted-text" id="versionBadge">v1</span>
+              <span class="muted-text version-tag" id="versionBadge">v1</span>
             </div>
             <div id="actionBody"></div>
           </section>
         </div>
 
-        <!-- Right Column: Seats + History & Log -->
         <div class="room-col-side">
-          <section class="card">
+          <!-- Compact Full-Table Seats Grid -->
+          <section class="card seats-card">
             <div class="card-header">
               <h2>座位与状态</h2>
-              <span class="muted-text" id="ladyStatusText"></span>
+              <span class="muted-text lady-status" id="ladyStatusText"></span>
             </div>
             <div id="playersList" class="players-grid"></div>
           </section>
 
-          <section class="card">
+          <!-- Intelligence Panel (Default: Vote Matrix) -->
+          <section class="card intel-card">
             <div class="card-header">
-              <h2>裁判记录与投票明细</h2>
+              <h2>战局情报</h2>
               <div id="historyTabGroup" class="tab-group" role="tablist">
-                <button class="tab-btn active" data-tab="events" type="button">审判日志</button>
-                <button class="tab-btn" data-tab="proposals" type="button">组队投票</button>
-                <button class="tab-btn" data-tab="quests" type="button">任务结果</button>
+                <button class="tab-btn active" data-tab="proposals" type="button">投票表</button>
+                <button class="tab-btn" data-tab="quests" type="button">任务</button>
+                <button class="tab-btn" data-tab="events" type="button">日志</button>
               </div>
             </div>
             <div id="historyPanel" class="history-panel"></div>
@@ -249,7 +224,7 @@ curl -X POST https://avalon.011203.xyz/api/rooms/ROOM1/assassinate -d '{"player"
   <div id="rulesModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="rulesModalTitle">
     <div class="modal-card modal-card-wide">
       <div class="modal-header">
-        <h3 id="rulesModalTitle">📖 阿瓦隆角色分配与游戏规则说明</h3>
+        <h3 id="rulesModalTitle">阿瓦隆角色分配与游戏规则说明</h3>
         <button id="closeRulesBtn" class="btn btn-ghost btn-sm" type="button">关闭</button>
       </div>
 
@@ -492,7 +467,7 @@ curl -X POST https://avalon.011203.xyz/api/rooms/ROOM1/assassinate -d '{"player"
       <div id="rulesTabFlow" class="rules-tab-panel hidden">
         <ol class="rules-flow-list">
           <li><strong>入座与确认板子（等待阶段）</strong>：5–10 名玩家输入昵称入座，配置经典或自定义板子及是否启用「湖中女神」，房主或任意玩家点击开局。</li>
-          <li><strong>查看秘密身份与夜间视野</strong>：发牌后点击「点击显示我的身份」查看自己角色与夜间信息（所有人视角互不泄露，列表均按座位号升序排序以防顺序泄密）。</li>
+          <li><strong>查看秘密身份与夜间视野</strong>：发牌后系统将默认为你展开当前秘密身份卡与夜间信息（所有人视角互不泄露，列表均按座位号升序排序以防顺序泄密，可随时点击「隐藏身份」防窥）。</li>
           <li><strong>队长选人发车（team_select）</strong>：当前队长按本轮规定人数选择出队玩家并提交提名。</li>
           <li><strong>全员公投（team_vote）</strong>：所有玩家秘密投票「赞成」或「反对」。全员投完后统一公开票型：<strong>严格过半数赞成</strong>才发车（平票算否决）。若未通过，流局计数 +1 并由下一位玩家担任队长；<strong>同一轮连续 5 次流局，坏人阵营直接获胜</strong>。</li>
           <li><strong>秘密执行任务（quest_vote）</strong>：出队玩家提交「任务成功」或「任务失败」。<strong>服务端强制好人阵营只能投成功</strong>；全员提交后只公开成功/失败总票数，不公开个人出票。除 7 人及以上第 4 轮需 2 张失败才判定任务失败外，其余轮次出现 1 张失败即判定任务失败。</li>
@@ -513,7 +488,7 @@ curl -X POST https://avalon.011203.xyz/api/rooms/ROOM1/assassinate -d '{"player"
   <div id="judgeModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="judgeModalTitle">
     <div class="modal-card">
       <div class="modal-header">
-        <h3 id="judgeModalTitle">⚖️ 裁判上帝视角</h3>
+        <h3 id="judgeModalTitle">裁判上帝视角</h3>
         <button id="closeJudgeBtn" class="btn btn-ghost btn-sm" type="button">关闭</button>
       </div>
       <div id="judgeModalWarning" class="judge-warning">

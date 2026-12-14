@@ -440,4 +440,86 @@ describe('EdgeOne handler & Blob concurrency', () => {
     expect(failedDel.res.status).toBe(500);
     expect(failedDel.json!.error).toBe('服务器内部错误');
   });
+
+  it('rejects duplicate player names with 409 DUPLICATE_PLAYER_NAME and keeps simultaneous blind voting sealed until all vote', async () => {
+    const created = await callApi('/api/rooms', {
+      method: 'POST',
+      body: { host: 'Alice' },
+    });
+    expect(created.res.status).toBe(201);
+    const roomId = created.json!.roomId as string;
+
+    for (const dup of ['Alice', 'alice', 'Ａｌｉｃｅ', 'Alice\u200B']) {
+      const rej = await callApi(`/api/rooms/${roomId}/join`, {
+        method: 'POST',
+        body: { player: dup },
+      });
+      expect(rej.res.status).toBe(409);
+      expect(rej.json!.code).toBe('DUPLICATE_PLAYER_NAME');
+    }
+
+    // Add 4 more distinct players and test leave/rejoin
+    for (const p of ['P2', 'P3', 'P4', 'P5']) {
+      const ok = await callApi(`/api/rooms/${roomId}/join`, { method: 'POST', body: { player: p } });
+      expect(ok.res.status).toBe(200);
+    }
+    const left = await callApi(`/api/rooms/${roomId}/leave`, {
+      method: 'POST',
+      body: { player: 'Alice' },
+    });
+    expect(left.res.status).toBe(200);
+    const rejoined = await callApi(`/api/rooms/${roomId}/join`, {
+      method: 'POST',
+      body: { player: 'Alice' },
+    });
+    expect(rejoined.res.status).toBe(200);
+
+    // Start game and propose a team
+    const started = await callApi(`/api/rooms/${roomId}/start`, {
+      method: 'POST',
+      body: { seed: 'blind-http' },
+    });
+    expect(started.res.status).toBe(200);
+    await callApi(`/api/rooms/${roomId}/propose`, {
+      method: 'POST',
+      body: { player: started.json!.state.currentLeader, team: ['Alice', 'P2'] },
+    });
+
+    // P2 casts 1st vote (approve = true)
+    const vote1 = await callApi(`/api/rooms/${roomId}/vote`, {
+      method: 'POST',
+      body: { player: 'P2', approve: true },
+    });
+    expect(vote1.res.status).toBe(200);
+    expect(vote1.json!.state.phase).toBe('team_vote');
+    expect(vote1.json!.state.proposalHistory).toHaveLength(0);
+    expect(vote1.json!.state.privateView?.myTeamVote).toBe(true);
+
+    // Unvoted player P3 checks state: must NOT see P2's vote choice
+    const stateP3 = await callApi(`/api/rooms/${roomId}/state?player=P3`);
+    expect(stateP3.res.status).toBe(200);
+    expect(stateP3.json!.state.phase).toBe('team_vote');
+    expect(stateP3.json!.state.proposalHistory).toHaveLength(0);
+    expect(stateP3.json!.state.teamVoteProgress.votedCount).toBe(1);
+    expect(stateP3.json!.state.privateView?.myTeamVote).toBeNull();
+
+    // Remaining 4 players vote false -> reveals all 5 votes simultaneously and rejects
+    for (const p of ['P3', 'P4', 'P5', 'Alice']) {
+      const v = await callApi(`/api/rooms/${roomId}/vote`, {
+        method: 'POST',
+        body: { player: p, approve: false },
+      });
+      expect(v.res.status).toBe(200);
+    }
+    const afterAll = await callApi(`/api/rooms/${roomId}/state?player=Alice`);
+    expect(afterAll.json!.state.phase).toBe('team_select');
+    expect(afterAll.json!.state.proposalHistory).toHaveLength(1);
+    expect(afterAll.json!.state.proposalHistory[0].votes).toEqual({
+      P2: true,
+      P3: false,
+      P4: false,
+      P5: false,
+      Alice: false,
+    });
+  });
 });
