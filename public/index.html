@@ -132,6 +132,7 @@ curl -X POST https://avalon.011203.xyz/api/rooms/ROOM1/assassinate -d '{"player"
 
         <div class="topbar-right">
           <span id="currentPlayerBadge" class="current-player-badge is-spectator">-</span>
+          <button id="manualRefreshBtn" class="btn-topbar-refresh" type="button" title="立即刷新房间状态">刷新</button>
           <details id="roomMoreMenu" class="more-menu">
             <summary class="more-menu-trigger" aria-label="更多房间操作">⋯</summary>
             <div class="more-menu-popover">
@@ -140,11 +141,10 @@ curl -X POST https://avalon.011203.xyz/api/rooms/ROOM1/assassinate -d '{"player"
                 <select id="perspectiveSelect" class="perspective-select menu-select" aria-label="切换玩家视角"></select>
               </div>
               <div class="menu-divider"></div>
-              <label class="menu-toggle-item" title="每 3 秒自动拉取状态（页面隐藏时暂停）">
+              <label class="menu-toggle-item" title="活跃期 3 秒刷新，无变化自动降频，长时间无动态自动暂停">
                 <input id="autoRefreshToggle" type="checkbox" checked />
-                <span>自动刷新 (3s)</span>
+                <span id="autoRefreshLabel">智能刷新 (3s)</span>
               </label>
-              <button id="manualRefreshBtn" class="menu-item" type="button">立即刷新状态</button>
               <button id="openRulesInRoomBtn" class="menu-item" type="button">角色与规则说明</button>
               <button id="openJudgeBtn" class="menu-item" type="button">裁判上帝视角</button>
               <div class="menu-divider"></div>
@@ -153,6 +153,11 @@ curl -X POST https://avalon.011203.xyz/api/rooms/ROOM1/assassinate -d '{"player"
           </details>
         </div>
       </header>
+
+      <div id="pollPausedBanner" class="poll-paused-banner hidden" role="status">
+        <span>长时间无动态，已暂停自动刷新以节省请求</span>
+        <button id="resumePollBtn" class="btn btn-secondary btn-sm" type="button">恢复刷新</button>
+      </div>
 
       <!-- 2. Compact Scoreboard + 5-Quest Strip -->
       <section class="card board-strip">

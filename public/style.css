@@ -531,6 +531,14 @@ select:focus {
   font-size: 0.9rem;
   letter-spacing: 0.06em;
   flex-shrink: 0;
+  overflow: hidden;
+}
+
+#roomCodeText {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .room-code-btn:hover {
@@ -540,12 +548,15 @@ select:focus {
 .copy-glyph {
   font-size: 0.78rem;
   color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .current-player-badge {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
   height: 30px;
+  line-height: 28px;
+  text-align: center;
   max-width: 136px;
   padding: 0 10px;
   border-radius: 999px;
@@ -563,6 +574,55 @@ select:focus {
   background: rgba(148, 163, 184, 0.12);
   border-color: var(--border-soft);
   color: var(--text-muted);
+}
+
+.btn-topbar-refresh {
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border-soft);
+  background: var(--bg-cell);
+  color: var(--text-main);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+  transition: all 0.14s ease;
+}
+
+.btn-topbar-refresh:hover {
+  border-color: var(--gold);
+  color: var(--gold);
+}
+
+.btn-topbar-refresh:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.btn-topbar-refresh.is-paused {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.12);
+}
+
+.poll-paused-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  font-size: 0.8rem;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.36);
+}
+
+.poll-paused-banner .btn {
+  flex-shrink: 0;
 }
 
 .perspective-select {
@@ -1652,8 +1712,12 @@ select:focus {
     padding: 8px 10px;
   }
   .current-player-badge {
-    max-width: 102px;
-    padding: 0 8px;
+    max-width: 82px;
+    padding: 0 7px;
+    font-size: 0.74rem;
+  }
+  .btn-topbar-refresh {
+    padding: 0 7px;
     font-size: 0.74rem;
   }
   .quest-track {
@@ -1672,5 +1736,24 @@ select:focus {
   .inline-row:not(.compact-inline) {
     flex-direction: column;
     align-items: stretch;
+  }
+}
+
+@media (max-width: 380px) {
+  .topbar-left,
+  .topbar-right {
+    gap: 4px;
+  }
+  .room-code-btn {
+    padding: 0 7px;
+  }
+  .copy-glyph {
+    display: none;
+  }
+  #roomCodeText {
+    max-width: 72px;
+  }
+  .current-player-badge {
+    max-width: 72px;
   }
 }

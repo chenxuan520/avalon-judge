@@ -3,6 +3,7 @@
 const STORAGE_NICKNAME_KEY = 'avalon_judge_nickname';
 const STORAGE_AUTOREFRESH_KEY = 'avalon_judge_autorefresh';
 const SESSION_JOINED_ROOMS_KEY = 'avalon_judge_joined_rooms';
+const IDLE_AUTO_PAUSE_MS = 20 * 60 * 1000;
 
 function getJoinedRooms() {
   try {
@@ -97,7 +98,13 @@ const appState = {
   activeTab: 'proposals',
   autoRefresh: localStorage.getItem(STORAGE_AUTOREFRESH_KEY) !== 'false',
   pollTimer: null,
+  unchangedPolls: 0,
+  lastActivityAt: Date.now(),
+  lastWakeFetchAt: 0,
+  pollPausedIdle: false,
+  currentPollIntervalMs: 3000,
   isFetching: false,
+  activeFetchSeq: 0,
   isSubmitting: false,
   latestStateSeq: 0,
   judgeConfirmed: false,
@@ -126,7 +133,10 @@ const el = {
   perspectiveSelect: document.getElementById('perspectiveSelect'),
   roomMoreMenu: document.getElementById('roomMoreMenu'),
   autoRefreshToggle: document.getElementById('autoRefreshToggle'),
+  autoRefreshLabel: document.getElementById('autoRefreshLabel'),
   manualRefreshBtn: document.getElementById('manualRefreshBtn'),
+  pollPausedBanner: document.getElementById('pollPausedBanner'),
+  resumePollBtn: document.getElementById('resumePollBtn'),
   openRulesInRoomBtn: document.getElementById('openRulesInRoomBtn'),
   openJudgeBtn: document.getElementById('openJudgeBtn'),
   deleteCurrentRoomBtn: document.getElementById('deleteCurrentRoomBtn'),
@@ -242,21 +252,85 @@ function buildStateUrl(roomId, playerName) {
   return `/api/rooms/${encodeURIComponent(roomId)}/state${qs}`;
 }
 
-function startPolling() {
-  stopPolling();
-  if (!appState.roomId || !appState.autoRefresh) return;
-  appState.pollTimer = setInterval(() => {
-    if (!document.hidden && appState.roomId && !appState.isFetching && !appState.isSubmitting) {
-      refreshRoomState({ silent: true });
+function computeNextPollDelayMs() {
+  const phase = appState.roomState?.phase;
+  const n = appState.unchangedPolls;
+  if (phase === 'finished') {
+    return n === 0 ? 8000 : 20000;
+  }
+  if (phase === 'team_vote' || phase === 'quest_vote') {
+    if (n < 4) return 3000;
+    if (n < 10) return 5000;
+    return 10000;
+  }
+  if (n < 3) return 3000;
+  if (n < 7) return 6000;
+  if (n < 14) return 10000;
+  return 15000;
+}
+
+function updatePollingUi() {
+  const pausedInRoom = Boolean(appState.roomId && appState.pollPausedIdle && appState.autoRefresh);
+  if (el.pollPausedBanner) {
+    el.pollPausedBanner.classList.toggle('hidden', !pausedInRoom);
+  }
+  if (el.manualRefreshBtn) {
+    el.manualRefreshBtn.classList.toggle('is-paused', pausedInRoom);
+  }
+  if (el.autoRefreshLabel) {
+    if (!appState.autoRefresh) {
+      el.autoRefreshLabel.textContent = '智能刷新（已关闭）';
+    } else if (appState.pollPausedIdle) {
+      el.autoRefreshLabel.textContent = '智能刷新（已暂停）';
+    } else {
+      el.autoRefreshLabel.textContent = `智能刷新 (${Math.round(appState.currentPollIntervalMs / 1000)}s)`;
     }
-  }, 3000);
+  }
 }
 
 function stopPolling() {
   if (appState.pollTimer) {
-    clearInterval(appState.pollTimer);
+    clearTimeout(appState.pollTimer);
     appState.pollTimer = null;
   }
+}
+
+function scheduleNextPoll() {
+  stopPolling();
+  if (!appState.roomId || !appState.autoRefresh || document.hidden) {
+    updatePollingUi();
+    return;
+  }
+  if (Date.now() - appState.lastActivityAt >= IDLE_AUTO_PAUSE_MS) {
+    appState.pollPausedIdle = true;
+    updatePollingUi();
+    return;
+  }
+  const delay = computeNextPollDelayMs();
+  appState.currentPollIntervalMs = delay;
+  appState.pollPausedIdle = false;
+  updatePollingUi();
+  const scheduledRoom = appState.roomId;
+  appState.pollTimer = setTimeout(async () => {
+    appState.pollTimer = null;
+    if (appState.roomId !== scheduledRoom || !appState.autoRefresh || document.hidden) return;
+    if (!appState.isFetching && !appState.isSubmitting) {
+      await refreshRoomState({ silent: true });
+    } else {
+      scheduleNextPoll();
+    }
+  }, delay);
+}
+
+function resetPollingCadence() {
+  appState.unchangedPolls = 0;
+  appState.lastActivityAt = Date.now();
+  appState.pollPausedIdle = false;
+  scheduleNextPoll();
+}
+
+function startPolling() {
+  resetPollingCadence();
 }
 
 async function loadRoomsList() {
@@ -490,10 +564,18 @@ async function enterRoom(roomId, rawOptions = {}) {
 function leaveToHome() {
   stopPolling();
   appState.latestStateSeq += 1;
+  appState.activeFetchSeq = appState.latestStateSeq;
+  appState.isFetching = false;
+  if (el.manualRefreshBtn) el.manualRefreshBtn.disabled = false;
+  if (el.resumePollBtn) el.resumePollBtn.disabled = false;
   appState.roomId = null;
   appState.roomState = null;
   appState.showIdentity = false;
   appState.judgeConfirmed = false;
+  appState.unchangedPolls = 0;
+  appState.pollPausedIdle = false;
+  appState.currentPollIntervalMs = 3000;
+  updatePollingUi();
   appState.nameConflictNotice = '';
   appState.suggestedSeatName = '';
   appState.playerName = appState.homeNickname;
@@ -507,12 +589,19 @@ function leaveToHome() {
   loadRoomsList();
 }
 
-async function refreshRoomState({ silent = false } = {}) {
+async function refreshRoomState({ silent = false, manual = false } = {}) {
   const targetRoom = appState.roomId;
   const targetPlayer = appState.playerName;
   if (!targetRoom) return;
+  if (silent && appState.isFetching) return;
+  if (manual && el.manualRefreshBtn?.disabled) return;
   const reqSeq = ++appState.latestStateSeq;
+  appState.activeFetchSeq = reqSeq;
   appState.isFetching = true;
+  if (manual) {
+    if (el.manualRefreshBtn) el.manualRefreshBtn.disabled = true;
+    if (el.resumePollBtn) el.resumePollBtn.disabled = true;
+  }
   try {
     const data = await apiFetch(buildStateUrl(targetRoom, targetPlayer));
     if (
@@ -524,6 +613,7 @@ async function refreshRoomState({ silent = false } = {}) {
     }
     const prevVersion = appState.roomState?.version;
     const prevPhase = appState.roomState?.phase;
+    const changed = prevVersion !== data.state.version;
     appState.roomState = data.state;
     if (prevPhase !== data.state.phase) {
       appState.selectedTeam = [];
@@ -538,19 +628,62 @@ async function refreshRoomState({ silent = false } = {}) {
         el.judgeModal.classList.add('hidden');
       }
     }
-    if (prevVersion !== data.state.version || !silent) {
+    if (changed || manual) {
+      appState.unchangedPolls = 0;
+      appState.lastActivityAt = Date.now();
+      appState.pollPausedIdle = false;
+    } else if (silent) {
+      appState.unchangedPolls += 1;
+    }
+    if (changed || !silent) {
       renderRoom();
     }
+    if (manual) {
+      showToast(
+        changed
+          ? `已更新至最新状态 (v${data.state.version})`
+          : `已是最新状态 (v${data.state.version})`,
+        changed ? 'success' : 'info'
+      );
+    }
   } catch (err) {
-    if (appState.roomId !== targetRoom) return;
+    if (
+      reqSeq !== appState.latestStateSeq ||
+      appState.roomId !== targetRoom ||
+      appState.playerName !== targetPlayer
+    ) {
+      return;
+    }
     if (err.code === 'ROOM_NOT_FOUND' || err.status === 404) {
       showToast('该房间已不存在或已被删除', 'error');
       leaveToHome();
       return;
     }
-    if (!silent) showToast(err.message, 'error');
+    if (silent) {
+      appState.unchangedPolls += 1;
+    } else {
+      showToast(err.message, 'error');
+    }
   } finally {
-    appState.isFetching = false;
+    if (reqSeq === appState.activeFetchSeq) {
+      appState.isFetching = false;
+      if (el.manualRefreshBtn) el.manualRefreshBtn.disabled = false;
+      if (el.resumePollBtn) el.resumePollBtn.disabled = false;
+    } else if (manual) {
+      if (el.manualRefreshBtn) el.manualRefreshBtn.disabled = false;
+      if (el.resumePollBtn) el.resumePollBtn.disabled = false;
+    }
+    if (
+      appState.roomId === targetRoom &&
+      !appState.isFetching &&
+      !appState.pollTimer &&
+      appState.autoRefresh &&
+      !document.hidden
+    ) {
+      scheduleNextPoll();
+    } else if (appState.roomId === targetRoom) {
+      updatePollingUi();
+    }
   }
 }
 
@@ -583,6 +716,7 @@ async function runRoomAction(endpoint, body, successMessage) {
       }
     }
     renderRoom();
+    resetPollingCadence();
     if (successMessage) showToast(successMessage, 'success');
     return true;
   } catch (err) {
@@ -593,6 +727,15 @@ async function runRoomAction(endpoint, body, successMessage) {
       return false;
     }
     showToast(err.message, 'error');
+    if (
+      !appState.pollTimer &&
+      !appState.isFetching &&
+      appState.autoRefresh &&
+      !document.hidden &&
+      !appState.pollPausedIdle
+    ) {
+      scheduleNextPoll();
+    }
     return false;
   } finally {
     appState.isSubmitting = false;
@@ -1506,21 +1649,37 @@ el.roomsList.addEventListener('click', (e) => {
 el.perspectiveSelect.addEventListener('change', () => {
   setActivePerspective(el.perspectiveSelect.value);
   appState.showIdentity = false;
+  appState.unchangedPolls = 0;
+  appState.lastActivityAt = Date.now();
+  appState.pollPausedIdle = false;
   if (el.roomMoreMenu) el.roomMoreMenu.open = false;
-  refreshRoomState();
+  refreshRoomState({ silent: false, manual: false });
 });
 
 el.autoRefreshToggle.addEventListener('change', () => {
   appState.autoRefresh = el.autoRefreshToggle.checked;
   localStorage.setItem(STORAGE_AUTOREFRESH_KEY, String(appState.autoRefresh));
   if (appState.autoRefresh) startPolling();
-  else stopPolling();
+  else {
+    appState.pollPausedIdle = false;
+    stopPolling();
+    updatePollingUi();
+  }
 });
 
 el.manualRefreshBtn.addEventListener('click', () => {
   if (el.roomMoreMenu) el.roomMoreMenu.open = false;
-  refreshRoomState();
+  refreshRoomState({ silent: false, manual: true });
 });
+
+if (el.resumePollBtn) {
+  el.resumePollBtn.addEventListener('click', () => {
+    appState.unchangedPolls = 0;
+    appState.lastActivityAt = Date.now();
+    appState.pollPausedIdle = false;
+    refreshRoomState({ silent: false, manual: true });
+  });
+}
 
 el.copyInviteBtn.addEventListener('click', async () => {
   const shareUrl = `${window.location.origin}/?room=${encodeURIComponent(appState.roomId)}`;
@@ -1603,6 +1762,7 @@ el.actionBody.addEventListener('click', async (e) => {
       appState.selectedTeam = [];
       appState.selectedTarget = '';
       renderRoom();
+      resetPollingCadence();
       showToast(`已以「${canonicalName}」加入房间`, 'success');
     } catch (err) {
       if (appState.roomId !== targetRoom) return;
@@ -1616,6 +1776,15 @@ el.actionBody.addEventListener('click', async (e) => {
       if (freshInput) {
         freshInput.focus();
         freshInput.select();
+      }
+      if (
+        !appState.pollTimer &&
+        !appState.isFetching &&
+        appState.autoRefresh &&
+        !document.hidden &&
+        !appState.pollPausedIdle
+      ) {
+        scheduleNextPoll();
       }
     } finally {
       appState.isSubmitting = false;
@@ -1670,6 +1839,7 @@ el.actionBody.addEventListener('click', async (e) => {
       }
       if (appState.roomId !== targetRoom || reqSeq !== appState.latestStateSeq) return;
       renderRoom();
+      resetPollingCadence();
       showToast('已补齐至 5 名玩家', 'success');
     } catch (err) {
       if (appState.roomId !== targetRoom || reqSeq !== appState.latestStateSeq) return;
@@ -1680,6 +1850,15 @@ el.actionBody.addEventListener('click', async (e) => {
       }
       if (addedAny) renderRoom();
       showToast(err.message, 'error');
+      if (
+        !appState.pollTimer &&
+        !appState.isFetching &&
+        appState.autoRefresh &&
+        !document.hidden &&
+        !appState.pollPausedIdle
+      ) {
+        scheduleNextPoll();
+      }
     } finally {
       appState.isSubmitting = false;
     }
@@ -1817,11 +1996,35 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && appState.roomId && appState.autoRefresh) {
+function handleWindowWake() {
+  if (document.hidden || !appState.roomId || !appState.autoRefresh) return;
+  const now = Date.now();
+  if (now - appState.lastWakeFetchAt < 1500) {
+    if (!appState.pollTimer && !appState.isFetching && !appState.pollPausedIdle) {
+      scheduleNextPoll();
+    }
+    return;
+  }
+  appState.lastWakeFetchAt = now;
+  appState.unchangedPolls = 0;
+  appState.lastActivityAt = now;
+  appState.pollPausedIdle = false;
+  if (!appState.isFetching && !appState.isSubmitting) {
     refreshRoomState({ silent: true });
+  } else {
+    scheduleNextPoll();
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    stopPolling();
+  } else {
+    handleWindowWake();
   }
 });
+
+window.addEventListener('focus', handleWindowWake);
 
 // Init
 (function init() {
@@ -1834,6 +2037,7 @@ document.addEventListener('visibilitychange', () => {
   }
   el.nicknameInput.value = appState.homeNickname;
   el.autoRefreshToggle.checked = appState.autoRefresh;
+  updatePollingUi();
   const params = new URLSearchParams(window.location.search);
   const initialRoom = params.get('room');
   if (initialRoom) {
