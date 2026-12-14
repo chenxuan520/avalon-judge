@@ -1378,6 +1378,13 @@ document.addEventListener('visibilitychange', () => {
 
 // Init
 (function init() {
+  const docsCodeEl = document.querySelector('#apiDocsDetails .code-block code');
+  if (docsCodeEl && window.location.origin) {
+    docsCodeEl.textContent = docsCodeEl.textContent.replaceAll(
+      'https://avalon.011203.xyz',
+      window.location.origin
+    );
+  }
   el.nicknameInput.value = appState.homeNickname;
   el.autoRefreshToggle.checked = appState.autoRefresh;
   const params = new URLSearchParams(window.location.search);

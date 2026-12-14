@@ -1,0 +1,15 @@
+{
+  "outputDirectory": "public",
+  "caches": [
+    {
+      "source": "/roles/*",
+      "cacheTtl": 2592000
+    }
+  ],
+  "cloudFunctions": {
+    "maxDuration": 30,
+    "regions": {
+      "mainland": ["ap-guangzhou"]
+    }
+  }
+}

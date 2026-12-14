@@ -1,10 +1,10 @@
 # 阿瓦隆服务端审判程序（Avalon Judge）
 
-基于 **Cloudflare Workers + Durable Objects** 实现的阿瓦隆（The Resistance: Avalon）服务端裁判程序与轻量 Web 客户端。
+基于 **Cloudflare Workers + Durable Objects** 与 **EdgeOne Makers（Node.js Cloud Functions + Blob 存储）** 双平台实现的阿瓦隆（The Resistance: Avalon）服务端裁判程序与轻量 Web 客户端。
 
-- **在线地址**：https://avalon.011203.xyz
-- **备用地址**：https://avalon-judge.011203.workers.dev
-- **接口文档**：https://avalon.011203.xyz/api/docs
+- **国内直连地址（EdgeOne Makers）**：https://avalon.androidftp.top
+- **海外 / CF 节点地址**：https://avalon.011203.xyz （备用：https://avalon-judge.011203.workers.dev）
+- **接口文档**：https://avalon.androidftp.top/api/docs （或 https://avalon.011203.xyz/api/docs ）
 
 ## 特性概览
 
@@ -108,6 +108,13 @@ npm run dev
 部署与线上全流程冒烟测试：
 
 ```bash
+# Cloudflare Workers 部署与测试
 npm run deploy
 npm run smoke:prod
+
+# EdgeOne Makers 构建、校验、部署与测试
+npm run build:edgeone
+edgeone validate
+npm run deploy:edgeone
+AVALON_BASE_URL=https://avalon.androidftp.top npm run smoke:prod
 ```
