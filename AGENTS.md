@@ -32,6 +32,7 @@
 | `test/avalon.test.ts` | 阿瓦隆规则引擎与状态机单元测试 |
 | `test/edgeone-handler.test.ts` | EdgeOne 处理器、Mock Blob（含 `decodeURIComponent` 陷阱复现）、并发竞态与安全防伪造单元测试 |
 | `scripts/smoke-production.mjs` | 线上全流程端到端冒烟测试脚本（含全部 9 张 WebP 与完整一局对局及清理） |
+| `.github/workflows/ci-deploy.yml` | GitHub Actions 自动校验与推送 `main` 自动双端部署（Cloudflare Workers + EdgeOne Makers） |
 | `edgeone.json` / `wrangler.jsonc` | EdgeOne Makers 与 Cloudflare Workers 部署配置 |
 
 ---
@@ -148,7 +149,23 @@ edgeone validate
    ```
 3. **双端同步原则**：若修改了共享文件（`src/avalon.ts`、`src/http-shared.ts` 或 `public/*`），应在条件允许时同步部署 EdgeOne 与 Cloudflare 两端，确保两个在线域名行为一致。
 
-### 5.5 Git 提交前检查
+### 5.5 GitHub Actions CI/CD 自动部署
+
+仓库已配置 [`.github/workflows/ci-deploy.yml`](.github/workflows/ci-deploy.yml)：
+
+1. **触发机制**：
+   - `pull_request`（目标 `main`）：仅执行 `verify` 校验流水线（构建 EdgeOne 产物、JS 语法检查、TypeScript 类型检查、Vitest 单元测试、`wrangler deploy --dry-run`），并发策略自动取消同分支旧 PR 检查。
+   - `push` 到 `main` / `workflow_dispatch`：在 `verify` 通过后，并行触发 **`deploy-cloudflare`**（发布至 `https://avalon.011203.xyz`）与 **`deploy-edgeone`**（发布至 `https://avalon.androidftp.top`），并在部署完成后自动运行 `smoke:prod` 与 `/api/health` 验收；`main` 并发队列不取消进行中的发布，避免触发 EdgeOne 免费版单并发构建冲突。
+2. **所需 GitHub Repository Secrets**（严禁明文写入仓库或打印）：
+   - `CLOUDFLARE_API_TOKEN`：具有当前账户 Workers Scripts & Routes 编辑权限的 API Token。
+   - `EDGEONE_API_TOKEN`：EdgeOne CLI 登录凭证对应的中国站 Pages API Token（工作流内配合 `EDGEONE_PAGES_API_REGION: china`、`EDGEONE_NON_INTERACTIVE: 1` 使用，并对部署输出中的 `eo_token=...` 做日志脱敏）。
+3. **轮换 Secret**：
+   ```bash
+   gh secret set CLOUDFLARE_API_TOKEN
+   gh secret set EDGEONE_API_TOKEN
+   ```
+
+### 5.6 Git 提交前检查
 
 ```bash
 git status

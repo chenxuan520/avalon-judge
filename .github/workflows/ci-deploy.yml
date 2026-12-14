@@ -1,0 +1,152 @@
+name: CI & Dual-Platform Deploy
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      run_smoke:
+        description: Run post-deploy production smoke tests
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-deploy-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Build, Typecheck & Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build EdgeOne Cloud Function bundle
+        run: |
+          npm run build:edgeone
+          git diff --exit-code cloud-functions/
+
+      - name: Syntax check runtime scripts
+        run: |
+          node --check "cloud-functions/api/[[default]].js"
+          node --check public/app.js
+          node --check scripts/smoke-production.mjs
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Validate Wrangler config (dry-run)
+        run: npx wrangler deploy --dry-run
+
+  deploy-cloudflare:
+    name: Deploy Cloudflare Workers
+    needs: verify
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Deploy Worker & Assets to Cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          test -n "$CLOUDFLARE_API_TOKEN" || { echo "Missing CLOUDFLARE_API_TOKEN secret" >&2; exit 1; }
+          npm run deploy
+
+      - name: Run Cloudflare production smoke test
+        if: github.event_name != 'workflow_dispatch' || inputs.run_smoke
+        env:
+          AVALON_BASE_URL: https://avalon.011203.xyz
+        run: |
+          for i in 1 2 3 4 5 6; do
+            if curl -fsSI https://avalon.011203.xyz/api/health >/dev/null; then
+              break
+            fi
+            sleep 5
+          done
+          sleep 3
+          npm run smoke:prod
+          curl -fsSI https://avalon.011203.xyz/api/health
+
+  deploy-edgeone:
+    name: Deploy EdgeOne Makers
+    needs: verify
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install EdgeOne CLI
+        run: npm install -g edgeone@1.7.8
+
+      - name: Build, validate & deploy to EdgeOne Makers
+        shell: bash
+        env:
+          EDGEONE_PAGES_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}
+          EDGEONE_PAGES_API_REGION: china
+          EDGEONE_NON_INTERACTIVE: '1'
+          PAGES_SOURCE: skills
+        run: |
+          set -o pipefail
+          test -n "$EDGEONE_PAGES_API_TOKEN" || { echo "Missing EDGEONE_API_TOKEN secret" >&2; exit 1; }
+          npm run build:edgeone
+          edgeone validate
+          edgeone makers deploy -n avalon-judge -a chinese-mainland --json 2>&1 | sed -E "s/eo_token=[^&\"'[:space:]]+/eo_token=***REDACTED***/g"
+
+      - name: Run EdgeOne production smoke test
+        if: github.event_name != 'workflow_dispatch' || inputs.run_smoke
+        env:
+          AVALON_BASE_URL: https://avalon.androidftp.top
+        run: |
+          for i in 1 2 3 4 5 6; do
+            if curl -fsSI https://avalon.androidftp.top/api/health >/dev/null; then
+              break
+            fi
+            sleep 5
+          done
+          sleep 3
+          npm run smoke:prod
+          curl -fsSI https://avalon.androidftp.top/api/health

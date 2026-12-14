@@ -121,3 +121,11 @@ edgeone validate
 npm run deploy:edgeone
 AVALON_BASE_URL=https://avalon.androidftp.top npm run smoke:prod
 ```
+
+### CI/CD 自动部署
+
+仓库内置 GitHub Actions 工作流 [`.github/workflows/ci-deploy.yml`](.github/workflows/ci-deploy.yml)：
+
+- 提 PR 到 `main` 时自动运行构建、`tsc` 类型检查、Vitest 单元测试与 `wrangler` 预检。
+- 推送或合入 `main` 时自动依次校验并同步发布至 **Cloudflare Workers**（`https://avalon.011203.xyz`）与 **EdgeOne Makers**（`https://avalon.androidftp.top`），随后自动跑线上全流程冒烟验证。
+- 需在 GitHub 仓库 Settings → Secrets and variables → Actions 配置两个密钥：`CLOUDFLARE_API_TOKEN` 与 `EDGEONE_API_TOKEN`。
