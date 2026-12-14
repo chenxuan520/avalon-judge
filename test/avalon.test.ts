@@ -3,13 +3,16 @@ import {
   AvalonError,
   QUEST_TEAM_SIZES,
   ROLE_INFO,
+  assertCanDeleteRoom,
   buildJudgeView,
   buildPublicView,
   buildRolePool,
   computePrivateView,
   createRoomState,
   joinPlayer,
+  kickPlayer,
   leavePlayer,
+  normalizeRoomPassword,
   proposeTeam,
   requiredFails,
   resetRoom,
@@ -34,7 +37,7 @@ function makeStartedRoom(
   if (config) {
     updateConfig(state, config);
   }
-  startGame(state, { seed });
+  startGame(state, { actor: 'P1', seed });
   return state;
 }
 
@@ -194,7 +197,7 @@ describe('Avalon rules & adjudicator', () => {
     expect(state.config.mode).toBe('custom');
     expect(state.config.mordred).toBe(true);
 
-    expect(() => startGame(state)).toThrow(AvalonError);
+    expect(() => startGame(state, { actor: state.host })).toThrow(AvalonError);
   });
 
   it('enforces simultaneous blind team voting and secret quest voting with zero pre-reveal leaks', () => {
@@ -573,7 +576,7 @@ describe('Avalon rules & adjudicator', () => {
     expect(s2.winner).toBe('good');
     expect(s2.winReason).toBe('assassination_missed');
 
-    resetRoom(s2);
+    resetRoom(s2, { actor: 'P1' });
     expect(s2.phase).toBe('lobby');
     expect(s2.players).toHaveLength(5);
     expect(s2.config.ladyOfLake).toBe(true);
@@ -615,5 +618,96 @@ describe('Avalon rules & adjudicator', () => {
     expect(s7.phase).toBe('finished');
     expect(s7.winner).toBe('good');
     expect(s7.winReason).toBe('assassination_missed');
+  });
+
+  it('enforces host-only start, kick, reset, dissolve, post-game leave, autoStart, and password normalization', () => {
+    // Password normalization & non-leaking views
+    expect(normalizeRoomPassword(undefined)).toBeNull();
+    expect(normalizeRoomPassword('   ')).toBeNull();
+    expect(normalizeRoomPassword('  secret123  ')).toBe('secret123');
+    expect(() => normalizeRoomPassword('x'.repeat(25))).toThrowError(AvalonError);
+
+    const room = createRoomState('GOV1', { host: 'Host1', password: '  pw#123  ' });
+    expect(room.password).toBe('pw#123');
+    for (const p of ['P2', 'P3', 'P4', 'P5', 'TempGuy']) {
+      joinPlayer(room, p);
+    }
+
+    const pub = buildPublicView(room, 'Host1');
+    const judge = buildJudgeView(room);
+    expect(pub.hasPassword).toBe(true);
+    expect(JSON.stringify(pub)).not.toContain('pw#123');
+    expect(JSON.stringify(judge)).not.toContain('pw#123');
+
+    // Empty room with host: only host can delete; empty room without host: anyone can delete
+    expect(() => assertCanDeleteRoom(room, 'P2')).toThrowError(/仅房主/);
+    expect(() => assertCanDeleteRoom(room, undefined)).toThrowError(/仅房主/);
+    expect(() => assertCanDeleteRoom(room, 'Host1')).not.toThrow();
+    const emptyRoom = createRoomState('EMPTY1');
+    expect(() => assertCanDeleteRoom(emptyRoom, undefined)).not.toThrow();
+
+    // Host-only kick in lobby
+    expect(() => kickPlayer(room, 'P2', 'TempGuy')).toThrowError(/仅房主/);
+    expect(() => kickPlayer(room, 'Host1', 'Host1')).toThrowError(/不能踢出自己/);
+    expect(() => kickPlayer(room, 'Host1', 'Ghost')).toThrowError(/不在房间中/);
+    kickPlayer(room, 'Host1', 'TempGuy');
+    expect(room.players.map((p) => p.name)).toEqual(['Host1', 'P2', 'P3', 'P4', 'P5']);
+    expect(room.players.map((p) => p.seat)).toEqual([0, 1, 2, 3, 4]);
+
+    // Host-only startGame
+    expect(() => startGame(room, { actor: 'P2', seed: 'gov-seed' })).toThrowError(/仅房主/);
+    startGame(room, { actor: 'Host1', seed: 'gov-seed' });
+    expect(room.phase).toBe('team_select');
+
+    // Kick & leave blocked while game is running
+    expect(() => kickPlayer(room, 'Host1', 'P2')).toThrowError(/等待阶段/);
+    expect(() => leavePlayer(room, 'P2')).toThrowError(/无法退出/);
+
+    // Drive game to finished (3 failed quests)
+    const evil = room.players.filter((p) => p.alignment === 'evil').map((p) => p.name);
+    const good = room.players.filter((p) => p.alignment === 'good').map((p) => p.name);
+    for (const qSize of [2, 3, 2]) {
+      const team = [evil[0], ...good.slice(0, qSize - 1)];
+      proposeTeam(room, getLeaderName(room), team);
+      approveCurrentProposal(room);
+      submitQuestVote(room, evil[0], false);
+      good.slice(0, qSize - 1).forEach((p) => submitQuestVote(room, p, true));
+    }
+    expect(room.phase).toBe('finished');
+
+    // Non-host cannot reset or autoStart
+    expect(() => resetRoom(room, { actor: 'P2', autoStart: true })).toThrowError(/仅房主/);
+
+    // Host can autoStart directly into Game 2 while preserving password & host
+    resetRoom(room, { actor: 'Host1', autoStart: true, seed: 'gov-seed-2' });
+    expect(room.phase).toBe('team_select');
+    expect(room.questHistory).toHaveLength(0);
+    expect(room.proposalHistory).toHaveLength(0);
+    expect(room.password).toBe('pw#123');
+    expect(room.host).toBe('Host1');
+
+    // Finish Game 2, test leavePlayer in finished phase (with host transfer + <5 guard on autoStart)
+    const evil2 = room.players.filter((p) => p.alignment === 'evil').map((p) => p.name);
+    const good2 = room.players.filter((p) => p.alignment === 'good').map((p) => p.name);
+    for (const qSize of [2, 3, 2]) {
+      const team = [evil2[0], ...good2.slice(0, qSize - 1)];
+      proposeTeam(room, getLeaderName(room), team);
+      approveCurrentProposal(room);
+      submitQuestVote(room, evil2[0], false);
+      good2.slice(0, qSize - 1).forEach((p) => submitQuestVote(room, p, true));
+    }
+    expect(room.phase).toBe('finished');
+
+    leavePlayer(room, 'Host1');
+    expect(room.host).toBe('P2');
+    expect(room.players).toHaveLength(4);
+    expect(room.phase).toBe('finished');
+
+    // With 4 players, autoStart fails without corrupting finished phase, then reset returns to lobby
+    expect(() => resetRoom(room, { actor: 'P2', autoStart: true })).toThrowError(/仅剩 4 名玩家/);
+    expect(room.phase).toBe('finished');
+    resetRoom(room, { actor: 'P2', autoStart: false });
+    expect(room.phase).toBe('lobby');
+    expect(room.password).toBe('pw#123');
   });
 });

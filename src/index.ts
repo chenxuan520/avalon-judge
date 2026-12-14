@@ -1,6 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import {
   AvalonError,
+  assertCanDeleteRoom,
   buildJudgeView,
   buildPublicView,
   createRoomState,
@@ -11,9 +12,11 @@ import {
   MAX_REGISTRY_ROOMS,
   ROOM_TTL_MS,
   applyRoomAction,
+  assertRoomPassword,
   buildDocsPayload,
   decodeRoomParam,
   errorResponse,
+  extractActorParam,
   extractConfigPatch,
   generateRoomId,
   jsonResponse,
@@ -193,7 +196,11 @@ export class AvalonRoom extends DurableObject<Env> {
           const roomId = normalizeRoomId(body.roomId);
           const host = typeof body.host === 'string' ? body.host : undefined;
           const config = extractConfigPatch(body.config);
-          const state = createRoomState(roomId, { host, config });
+          const state = createRoomState(roomId, {
+            host,
+            password: body.password,
+            config,
+          });
           await this.saveState(state);
           return jsonResponse(
             {
@@ -207,6 +214,7 @@ export class AvalonRoom extends DurableObject<Env> {
 
         if (request.method === 'GET' && path === '/state') {
           const state = await this.requireState();
+          assertRoomPassword(state, request, url);
           const player = url.searchParams.get('player') ?? undefined;
           return jsonResponse({
             ok: true,
@@ -216,6 +224,7 @@ export class AvalonRoom extends DurableObject<Env> {
 
         if (request.method === 'GET' && path === '/judge') {
           const state = await this.requireState();
+          assertRoomPassword(state, request, url);
           return jsonResponse({
             ok: true,
             state: buildJudgeView(state),
@@ -224,11 +233,14 @@ export class AvalonRoom extends DurableObject<Env> {
 
         if ((request.method === 'DELETE' || request.method === 'POST') && path === '/delete') {
           const existing = await this.getState();
-          const targetRoomId = existing?.roomId ?? url.searchParams.get('roomId') ?? null;
-          await this.purgeState(targetRoomId);
           if (!existing) {
             throw new AvalonError(404, 'ROOM_NOT_FOUND', '房间不存在或已被删除');
           }
+          const body = await readJsonBody(request);
+          assertRoomPassword(existing, request, url, body);
+          assertCanDeleteRoom(existing, extractActorParam(url, body));
+          const targetRoomId = existing.roomId ?? url.searchParams.get('roomId') ?? null;
+          await this.purgeState(targetRoomId);
           return jsonResponse({
             ok: true,
             deleted: true,
@@ -243,6 +255,7 @@ export class AvalonRoom extends DurableObject<Env> {
         const current = await this.requireState();
         const state = structuredClone(current);
         const body = await readJsonBody(request);
+        assertRoomPassword(state, request, url, body);
         const action = path.startsWith('/') ? path.slice(1) : path;
         const { viewer } = applyRoomAction(state, action, body);
         await this.saveState(state);
@@ -327,12 +340,17 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     if (request.method === 'DELETE' && deleteRoomMatch) {
       const roomId = normalizeRoomId(decodeRoomParam(deleteRoomMatch[1]));
       const stub = env.AVALON_ROOMS.getByName(roomId);
-      return await stub.fetch(`http://room/delete?roomId=${encodeURIComponent(roomId)}`, {
+      const forwardUrl = new URL('http://room/delete');
+      forwardUrl.search = url.search;
+      forwardUrl.searchParams.set('roomId', roomId);
+      return await stub.fetch(forwardUrl.toString(), {
         method: 'DELETE',
+        headers: request.headers,
+        body: request.body ?? undefined,
       });
     }
 
-    const roomMatch = /^\/api\/rooms\/([^/]+)\/(state|judge|join|leave|config|start|propose|vote|quest|lady|assassinate|reset|delete)$/.exec(
+    const roomMatch = /^\/api\/rooms\/([^/]+)\/(state|judge|join|leave|kick|config|start|propose|vote|quest|lady|assassinate|reset|delete)$/.exec(
       path
     );
     if (roomMatch) {

@@ -100,7 +100,28 @@ async function main() {
       );
     }
 
-    // 4. Room registry check
+    // 4. Room registry check + host-only lobby kick
+    await req(`/api/rooms/${roomId}/join`, {
+      method: 'POST',
+      body: { player: '临时占位' },
+    });
+    const nonHostKick = await req(`/api/rooms/${roomId}/kick`, {
+      method: 'POST',
+      body: { player: '玩家2', target: '临时占位' },
+    });
+    assert(
+      nonHostKick.status === 403 && nonHostKick.json?.code === 'NOT_HOST',
+      `Non-host kick expected 403 NOT_HOST, got ${nonHostKick.status}`
+    );
+    const kicked = await req(`/api/rooms/${roomId}/kick`, {
+      method: 'POST',
+      body: { player: '玩家1', target: '临时占位' },
+    });
+    assert(
+      kicked.status === 200 && kicked.json?.state?.playerCount === 5,
+      `Host kick failed: ${kicked.status} ${kicked.text}`
+    );
+
     const roomsList = await req('/api/rooms');
     assert(roomsList.status === 200 && roomsList.json?.ok === true, 'GET /api/rooms failed');
     assert(
@@ -108,10 +129,19 @@ async function main() {
       `Room ${roomId} not found in /api/rooms`
     );
 
-    // 5. Start game
+    // 5. Host-only start game
+    const nonHostStart = await req(`/api/rooms/${roomId}/start`, {
+      method: 'POST',
+      body: { player: '玩家2', seed: 'prod-smoke-2026' },
+    });
+    assert(
+      nonHostStart.status === 403 && nonHostStart.json?.code === 'NOT_HOST',
+      `Non-host start expected 403 NOT_HOST, got ${nonHostStart.status}`
+    );
+
     const started = await req(`/api/rooms/${roomId}/start`, {
       method: 'POST',
-      body: { seed: 'prod-smoke-2026' },
+      body: { player: '玩家1', seed: 'prod-smoke-2026' },
     });
     assert(started.status === 200 && started.json?.ok === true, `Start game failed: ${started.text}`);
     let state = started.json.state;
@@ -223,17 +253,43 @@ async function main() {
     assert(state.winReason === 'merlin_assassinated', `Unexpected winReason: ${state.winReason}`);
     assert(state.players.every((p) => p.role !== null), 'Finished public state should reveal roles');
 
-    // 10. Reset room
+    // 10. Post-game host autoStart -> Game 2 -> reset back to lobby -> host-only DELETE
+    const nonHostAutoStart = await req(`/api/rooms/${roomId}/reset`, {
+      method: 'POST',
+      body: { player: '玩家2', autoStart: true },
+    });
+    assert(
+      nonHostAutoStart.status === 403 && nonHostAutoStart.json?.code === 'NOT_HOST',
+      `Non-host autoStart expected 403 NOT_HOST, got ${nonHostAutoStart.status}`
+    );
+
+    const game2 = await req(`/api/rooms/${roomId}/reset`, {
+      method: 'POST',
+      body: { player: '玩家1', autoStart: true, seed: 'prod-smoke-game2' },
+    });
+    assert(
+      game2.status === 200 && game2.json?.state?.phase === 'team_select',
+      `Host autoStart failed: ${game2.status} ${game2.text}`
+    );
+
     const reset = await req(`/api/rooms/${roomId}/reset`, {
       method: 'POST',
-      body: {},
+      body: { player: '玩家1', autoStart: false },
     });
     assert(reset.status === 200 && reset.json.state.phase === 'lobby', 'Reset room failed');
     assert(reset.json.state.playerCount === 5, 'Reset should preserve 5 players');
     assert(reset.json.state.plannedRoles?.length === 5, 'Expected plannedRoles on 5p lobby');
 
-    // 11. Delete room & verify cleanup
-    const deleted = await req(`/api/rooms/${roomId}`, {
+    // 11. Host-only delete & verify cleanup
+    const nonHostDel = await req(`/api/rooms/${roomId}?player=${encodeURIComponent('玩家2')}`, {
+      method: 'DELETE',
+    });
+    assert(
+      nonHostDel.status === 403 && nonHostDel.json?.code === 'NOT_HOST',
+      `Non-host delete expected 403 NOT_HOST, got ${nonHostDel.status}`
+    );
+
+    const deleted = await req(`/api/rooms/${roomId}?player=${encodeURIComponent('玩家1')}`, {
       method: 'DELETE',
     });
     assert(deleted.status === 200 && deleted.json?.deleted === true, `Delete room failed: ${deleted.text}`);
@@ -252,12 +308,66 @@ async function main() {
       `Deleted room ${roomId} should not remain in /api/rooms`
     );
 
+    // 12. Password-protected room auth & zero plaintext leak check
+    let pwRoomId = null;
+    let pwRoomDeleted = false;
+    const secretPw = 'pw#测试2026';
+    const pwHeaders = {
+      'X-Room-Password': encodeURIComponent(secretPw),
+      'X-Room-Password-Encoded': '1',
+    };
+    try {
+      const pwCreated = await req('/api/rooms', {
+        method: 'POST',
+        body: { host: '房主A', password: secretPw },
+      });
+      assert(
+        pwCreated.status === 201 && pwCreated.json?.state?.hasPassword === true,
+        `Create password room failed: ${pwCreated.text}`
+      );
+      assert(!pwCreated.text.includes(secretPw), 'Password room create response leaked password!');
+      pwRoomId = pwCreated.json.roomId;
+
+      const unauthState = await req(`/api/rooms/${pwRoomId}/state`);
+      assert(
+        unauthState.status === 403 && unauthState.json?.code === 'ROOM_PASSWORD_REQUIRED',
+        `Expected 403 ROOM_PASSWORD_REQUIRED, got ${unauthState.status}`
+      );
+
+      const wrongState = await req(`/api/rooms/${pwRoomId}/state`, {
+        headers: { 'X-Room-Password': 'wrong-pw' },
+      });
+      assert(
+        wrongState.status === 403 && wrongState.json?.code === 'INVALID_PASSWORD',
+        `Expected 403 INVALID_PASSWORD, got ${wrongState.status}`
+      );
+
+      const validState = await req(`/api/rooms/${pwRoomId}/state`, { headers: pwHeaders });
+      assert(validState.status === 200 && validState.json?.state?.hasPassword === true, 'Valid password state failed');
+
+      const pwDel = await req(`/api/rooms/${pwRoomId}?player=${encodeURIComponent('房主A')}`, {
+        method: 'DELETE',
+        headers: pwHeaders,
+      });
+      assert(pwDel.status === 200 && pwDel.json?.deleted === true, `Delete password room failed: ${pwDel.text}`);
+      pwRoomDeleted = true;
+    } finally {
+      if (pwRoomId && !pwRoomDeleted) {
+        await req(`/api/rooms/${pwRoomId}?player=${encodeURIComponent('房主A')}`, {
+          method: 'DELETE',
+          headers: pwHeaders,
+        }).catch(() => undefined);
+      }
+    }
+
     console.log('ALL PRODUCTION SMOKE CHECKS PASSED!');
   } finally {
     if (roomId && !roomDeleted) {
       for (let attempt = 1; attempt <= 2; attempt++) {
         try {
-          const delRes = await req(`/api/rooms/${roomId}`, { method: 'DELETE' });
+          const delRes = await req(`/api/rooms/${roomId}?player=${encodeURIComponent('玩家1')}`, {
+            method: 'DELETE',
+          });
           if (delRes.status === 200 || delRes.status === 404) {
             roomDeleted = true;
             break;

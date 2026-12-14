@@ -7,6 +7,7 @@ import {
   defaultAutoRoles,
   joinPlayer,
   leavePlayer,
+  kickPlayer,
   proposeTeam,
   requiredFails,
   resetRoom,
@@ -29,6 +30,7 @@ export interface RoomSummary {
   playerCount: number;
   players: string[];
   host: string | null;
+  hasPassword: boolean;
   goodWins: number;
   evilWins: number;
   createdAt: number;
@@ -44,7 +46,7 @@ export const MAX_REGISTRY_ROOMS = 200;
 export const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, HEAD, POST, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type',
+  'Access-Control-Allow-Headers': 'Content-Type, X-Room-Password, X-Room-Password-Encoded',
   'Access-Control-Max-Age': '86400',
   'Cache-Control': 'no-store',
 };
@@ -172,6 +174,66 @@ export function extractConfigPatch(raw: unknown): Partial<GameConfig> | undefine
   return patch;
 }
 
+export function extractRoomPassword(
+  request: Request,
+  url?: URL,
+  body?: Record<string, unknown>
+): string | null {
+  if (body && typeof body.password === 'string') {
+    const trimmed = body.password.replace(/[\u200B\u200C\uFEFF]/g, '').trim();
+    if (trimmed) return trimmed;
+  }
+  const headerVal = request.headers.get('X-Room-Password');
+  if (headerVal !== null) {
+    let decoded = headerVal;
+    if (request.headers.get('X-Room-Password-Encoded') === '1') {
+      try {
+        decoded = decodeURIComponent(headerVal);
+      } catch {
+        throw new AvalonError(400, 'INVALID_ROOM_PASSWORD', '房间密码请求头编码无效');
+      }
+    }
+    const trimmed = decoded.replace(/[\u200B\u200C\uFEFF]/g, '').trim();
+    if (trimmed) return trimmed;
+  }
+  const targetUrl = url ?? new URL(request.url);
+  const queryVal = targetUrl.searchParams.get('password');
+  if (queryVal !== null) {
+    const trimmed = queryVal.replace(/[\u200B\u200C\uFEFF]/g, '').trim();
+    if (trimmed) return trimmed;
+  }
+  return null;
+}
+
+export function assertRoomPassword(
+  state: RoomState,
+  request: Request,
+  url?: URL,
+  body?: Record<string, unknown>
+): void {
+  if (!state.password) {
+    return;
+  }
+  const supplied = extractRoomPassword(request, url, body);
+  if (!supplied) {
+    throw new AvalonError(403, 'ROOM_PASSWORD_REQUIRED', '该房间已设置密码，请输入房间密码后再试');
+  }
+  if (supplied !== state.password) {
+    throw new AvalonError(403, 'INVALID_PASSWORD', '房间密码错误，请重新输入');
+  }
+}
+
+export function extractActorParam(
+  url: URL,
+  body?: Record<string, unknown>
+): string | undefined {
+  if (body && typeof body.player === 'string' && body.player.trim()) {
+    return body.player;
+  }
+  const qp = url.searchParams.get('player');
+  return qp && qp.trim() ? qp : undefined;
+}
+
 export function toRoomSummary(state: RoomState): RoomSummary {
   return {
     roomId: state.roomId,
@@ -181,6 +243,7 @@ export function toRoomSummary(state: RoomState): RoomSummary {
     playerCount: state.players.length,
     players: state.players.map((p) => p.name),
     host: state.host,
+    hasPassword: Boolean(state.password),
     goodWins: state.questHistory.filter((q) => q.passed).length,
     evilWins: state.questHistory.filter((q) => !q.passed).length,
     createdAt: state.createdAt,
@@ -195,7 +258,7 @@ export function buildDocsPayload(origin: string) {
     title: '阿瓦隆服务端审判程序 HTTP API 文档',
     baseUrl: origin,
     transport: 'Pure HTTP JSON REST (无长连接 / 无 WebSocket / 无 SSE)',
-    auth: '无需鉴权（通过请求体或查询参数中的 player 昵称标识身份）',
+    auth: '可选房间密码鉴权（X-Room-Password / body.password / ?password=）；玩家与房主权限通过 player 昵称标识',
     endpoints: [
       { method: 'GET', path: '/api/health', desc: '服务健康检查' },
       { method: 'GET', path: '/api/docs', desc: '获取本接口与规则说明' },
@@ -203,7 +266,7 @@ export function buildDocsPayload(origin: string) {
       {
         method: 'POST',
         path: '/api/rooms',
-        body: { roomId: '可选自定义房间号', host: '可选房主昵称', config: '可选配置对象' },
+        body: { roomId: '可选自定义房间号', host: '可选房主昵称', password: '可选房间密码（最多24字符）', config: '可选配置对象' },
         desc: '创建阿瓦隆房间',
       },
       {
@@ -219,10 +282,16 @@ export function buildDocsPayload(origin: string) {
       {
         method: 'POST',
         path: '/api/rooms/:roomId/join',
-        body: { player: '昵称' },
+        body: { player: '昵称', password: '若设密码需提供' },
         desc: '加入房间（5-10人，严格同房异名；大小写/全半角重复返回 409 DUPLICATE_PLAYER_NAME）',
       },
-      { method: 'POST', path: '/api/rooms/:roomId/leave', body: { player: '昵称' }, desc: '离开房间（仅等待阶段）' },
+      { method: 'POST', path: '/api/rooms/:roomId/leave', body: { player: '昵称' }, desc: '离开房间（等待阶段或本局结束后）' },
+      {
+        method: 'POST',
+        path: '/api/rooms/:roomId/kick',
+        body: { player: '房主昵称', target: '被踢玩家昵称' },
+        desc: '房主在等待阶段踢出指定玩家（仅房主可用）',
+      },
       {
         method: 'POST',
         path: '/api/rooms/:roomId/config',
@@ -232,8 +301,8 @@ export function buildDocsPayload(origin: string) {
       {
         method: 'POST',
         path: '/api/rooms/:roomId/start',
-        body: { seed: '可选随机种子', shuffleSeats: false, player: '可选视角玩家' },
-        desc: '发牌并开始游戏（需 5-10 名玩家）',
+        body: { player: '房主昵称', seed: '可选随机种子', shuffleSeats: false },
+        desc: '发牌并开始游戏（仅房主可用，需 5-10 名玩家）',
       },
       {
         method: 'POST',
@@ -265,11 +334,16 @@ export function buildDocsPayload(origin: string) {
         body: { player: '刺客昵称', target: '目标玩家昵称' },
         desc: '好人 3 胜后，刺客选择一名玩家刺杀梅林',
       },
-      { method: 'POST', path: '/api/rooms/:roomId/reset', desc: '重置房间至等待阶段（保留玩家与配置）' },
+      {
+        method: 'POST',
+        path: '/api/rooms/:roomId/reset',
+        body: { player: '房主昵称', autoStart: false },
+        desc: '重置房间至等待阶段；autoStart 为 true 时直接重洗角色开启新一局（仅房主可用）',
+      },
       {
         method: 'DELETE',
         path: '/api/rooms/:roomId',
-        desc: '彻底删除房间及其状态（同时支持 POST /api/rooms/:roomId/delete）',
+        desc: '解散并彻底删除房间及其状态（仅房主可用，同时支持 POST /api/rooms/:roomId/delete）',
       },
     ],
     rulesSummary: {
@@ -324,6 +398,9 @@ export function applyRoomAction(
     case 'leave':
       leavePlayer(state, body.player);
       return {};
+    case 'kick':
+      kickPlayer(state, body.player, body.target);
+      return { viewer };
     case 'config': {
       const patch = extractConfigPatch(body.config ?? body) ?? {};
       updateConfig(state, patch);
@@ -332,7 +409,7 @@ export function applyRoomAction(
     case 'start': {
       const seed = typeof body.seed === 'string' ? body.seed : undefined;
       const shuffleSeats = typeof body.shuffleSeats === 'boolean' ? body.shuffleSeats : false;
-      startGame(state, { seed, shuffleSeats });
+      startGame(state, { actor: body.player, seed, shuffleSeats });
       return { viewer };
     }
     case 'propose':
@@ -354,9 +431,13 @@ export function applyRoomAction(
     case 'assassinate':
       submitAssassinate(state, body.player, body.target);
       return { viewer };
-    case 'reset':
-      resetRoom(state);
+    case 'reset': {
+      const autoStart = body.autoStart === true;
+      const seed = typeof body.seed === 'string' ? body.seed : undefined;
+      const shuffleSeats = typeof body.shuffleSeats === 'boolean' ? body.shuffleSeats : false;
+      resetRoom(state, { actor: body.player, autoStart, seed, shuffleSeats });
       return { viewer };
+    }
     default:
       throw new AvalonError(404, 'NOT_FOUND', 'API 路径不存在');
   }

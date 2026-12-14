@@ -145,6 +145,22 @@ function normalizePlayerName(name) {
 function normalizePlayerKey(name) {
   return name.normalize("NFKC").replace(/[\u200B-\u200D\uFEFF]/g, "").trim().replace(/\s+/g, " ").toLowerCase();
 }
+function normalizeRoomPassword(raw) {
+  if (raw === void 0 || raw === null) {
+    return null;
+  }
+  if (typeof raw !== "string") {
+    throw new AvalonError(400, "INVALID_ROOM_PASSWORD", "\u623F\u95F4\u5BC6\u7801\u5FC5\u987B\u662F\u5B57\u7B26\u4E32");
+  }
+  const trimmed = raw.replace(/[\u200B\u200C\uFEFF]/g, "").trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (trimmed.length > 24) {
+    throw new AvalonError(400, "INVALID_ROOM_PASSWORD", "\u623F\u95F4\u5BC6\u7801\u4E0D\u80FD\u8D85\u8FC7 24 \u4E2A\u5B57\u7B26");
+  }
+  return trimmed;
+}
 function defaultAutoRoles(playerCount) {
   switch (playerCount) {
     case 5:
@@ -284,6 +300,25 @@ function findPlayer(state, playerName) {
   }
   return found;
 }
+function assertHost(state, actor, actionLabel) {
+  if (!state.host) {
+    throw new AvalonError(409, "NO_HOST", "\u5F53\u524D\u623F\u95F4\u6682\u65E0\u623F\u4E3B");
+  }
+  let cleanActor = "";
+  if (typeof actor === "string") {
+    cleanActor = actor.replace(/[\u200B\u200C\uFEFF]/g, "").trim();
+  }
+  if (!cleanActor || cleanActor !== state.host) {
+    throw new AvalonError(403, "NOT_HOST", `\u4EC5\u623F\u4E3B\u300C${state.host}\u300D\u53EF\u4EE5${actionLabel}`);
+  }
+  return cleanActor;
+}
+function assertCanDeleteRoom(state, actor) {
+  if (!state.host) {
+    return;
+  }
+  assertHost(state, actor, "\u89E3\u6563\u623F\u95F4");
+}
 function advanceQuest(state, now) {
   state.questNumber += 1;
   state.leaderIndex = (state.leaderIndex + 1) % state.players.length;
@@ -302,6 +337,7 @@ function advanceQuest(state, now) {
 }
 function createRoomState(roomId, options) {
   const now = options?.now ?? Date.now();
+  const password = normalizeRoomPassword(options?.password);
   const state = {
     roomId,
     createdAt: now,
@@ -309,6 +345,7 @@ function createRoomState(roomId, options) {
     version: 1,
     phase: "lobby",
     host: null,
+    password,
     config: { ...DEFAULT_CONFIG },
     players: [],
     questNumber: 0,
@@ -325,7 +362,14 @@ function createRoomState(roomId, options) {
     assassination: null,
     winner: null,
     winReason: null,
-    events: [{ seq: 1, type: "room_created", message: `\u623F\u95F4 ${roomId} \u5DF2\u521B\u5EFA`, timestamp: now }]
+    events: [
+      {
+        seq: 1,
+        type: "room_created",
+        message: `\u623F\u95F4 ${roomId} \u5DF2\u521B\u5EFA${password ? "\uFF08\u5BC6\u7801\u623F\u95F4\uFF09" : ""}`,
+        timestamp: now
+      }
+    ]
   };
   if (options?.config) {
     updateConfig(state, options.config, now);
@@ -364,21 +408,49 @@ function joinPlayer(state, name, now = Date.now()) {
 }
 function leavePlayer(state, name, now = Date.now()) {
   const cleanName = normalizePlayerName(name);
-  if (state.phase !== "lobby") {
-    throw new AvalonError(409, "GAME_ALREADY_STARTED", "\u6E38\u620F\u8FDB\u884C\u4E2D\u65E0\u6CD5\u9000\u51FA\u623F\u95F4");
+  if (state.phase !== "lobby" && state.phase !== "finished") {
+    throw new AvalonError(409, "GAME_ALREADY_STARTED", "\u5BF9\u5C40\u8FDB\u884C\u4E2D\u65E0\u6CD5\u9000\u51FA\u623F\u95F4\uFF08\u53EF\u5728\u7B49\u5F85\u9636\u6BB5\u6216\u672C\u5C40\u7ED3\u675F\u540E\u9000\u51FA\uFF09");
   }
   const index = state.players.findIndex((p) => p.name === cleanName);
   if (index === -1) {
     throw new AvalonError(404, "PLAYER_NOT_FOUND", `\u73A9\u5BB6\u300C${cleanName}\u300D\u4E0D\u5728\u623F\u95F4\u4E2D`);
   }
+  const wasHost = state.host === cleanName;
   state.players.splice(index, 1);
   state.players.forEach((p, idx) => {
     p.seat = idx;
   });
-  if (state.host === cleanName) {
+  if (wasHost) {
     state.host = state.players[0]?.name ?? null;
   }
-  addEvent(state, "player_left", `\u73A9\u5BB6\u300C${cleanName}\u300D\u79BB\u5F00\u4E86\u623F\u95F4\uFF08\u5F53\u524D ${state.players.length} \u4EBA\uFF09`, now);
+  const hostSuffix = wasHost && state.host ? `\uFF0C\u623F\u4E3B\u5DF2\u79FB\u4EA4\u81F3\u300C${state.host}\u300D` : "";
+  addEvent(state, "player_left", `\u73A9\u5BB6\u300C${cleanName}\u300D\u79BB\u5F00\u4E86\u623F\u95F4${hostSuffix}\uFF08\u5F53\u524D ${state.players.length} \u4EBA\uFF09`, now);
+  touch(state, now);
+  return state;
+}
+function kickPlayer(state, actor, target, now = Date.now()) {
+  if (state.phase !== "lobby") {
+    throw new AvalonError(409, "GAME_ALREADY_STARTED", "\u6E38\u620F\u5DF2\u7ECF\u5F00\u59CB\uFF0C\u4EC5\u53EF\u5728\u7B49\u5F85\u9636\u6BB5\u8E22\u51FA\u73A9\u5BB6");
+  }
+  const hostName = assertHost(state, actor, "\u8E22\u51FA\u73A9\u5BB6");
+  const cleanTarget = normalizePlayerName(target);
+  if (cleanTarget === hostName) {
+    throw new AvalonError(400, "CANNOT_KICK_SELF", "\u623F\u4E3B\u4E0D\u80FD\u8E22\u51FA\u81EA\u5DF1\uFF0C\u5982\u9700\u79BB\u5F00\u8BF7\u70B9\u51FB\u9000\u51FA\u6216\u89E3\u6563\u623F\u95F4");
+  }
+  const index = state.players.findIndex((p) => p.name === cleanTarget);
+  if (index === -1) {
+    throw new AvalonError(404, "PLAYER_NOT_FOUND", `\u73A9\u5BB6\u300C${cleanTarget}\u300D\u4E0D\u5728\u623F\u95F4\u4E2D`);
+  }
+  state.players.splice(index, 1);
+  state.players.forEach((p, idx) => {
+    p.seat = idx;
+  });
+  addEvent(
+    state,
+    "player_kicked",
+    `\u623F\u4E3B\u300C${hostName}\u300D\u5C06\u73A9\u5BB6\u300C${cleanTarget}\u300D\u79FB\u51FA\u4E86\u623F\u95F4\uFF08\u5F53\u524D ${state.players.length} \u4EBA\uFF09`,
+    now
+  );
   touch(state, now);
   return state;
 }
@@ -430,6 +502,9 @@ function startGame(state, options) {
   const now = options?.now ?? Date.now();
   if (state.phase !== "lobby") {
     throw new AvalonError(409, "GAME_ALREADY_STARTED", "\u6E38\u620F\u5DF2\u7ECF\u5F00\u59CB");
+  }
+  if (state.host || state.players.length > 0) {
+    assertHost(state, options?.actor, "\u5F00\u59CB\u6E38\u620F");
   }
   const n = state.players.length;
   if (n < 5 || n > 10) {
@@ -847,7 +922,23 @@ function submitAssassinate(state, playerName, targetName, now = Date.now()) {
   touch(state, now);
   return state;
 }
-function resetRoom(state, now = Date.now()) {
+function resetRoom(state, options) {
+  const now = options?.now ?? Date.now();
+  const autoStart = Boolean(options?.autoStart);
+  if (state.host || autoStart || state.players.length > 0) {
+    assertHost(state, options?.actor, autoStart ? "\u5F00\u542F\u65B0\u4E00\u5C40" : "\u91CD\u7F6E\u623F\u95F4");
+  }
+  if (autoStart) {
+    const n = state.players.length;
+    if (n < 5 || n > 10) {
+      throw new AvalonError(
+        400,
+        "INVALID_PLAYER_COUNT",
+        `\u5F53\u524D\u623F\u95F4\u4EC5\u5269 ${n} \u540D\u73A9\u5BB6\uFF0C\u9700\u8981 5 \u81F3 10 \u540D\u73A9\u5BB6\u624D\u80FD\u76F4\u63A5\u5F00\u5C40\uFF08\u8BF7\u5148\u56DE\u5230\u7B49\u5F85\u623F\u8865\u5145\u73A9\u5BB6\uFF09`
+      );
+    }
+    buildRolePool(n, state.config);
+  }
   state.phase = "lobby";
   state.players = state.players.map((p, idx) => ({
     name: p.name,
@@ -869,6 +960,15 @@ function resetRoom(state, now = Date.now()) {
   state.assassination = null;
   state.winner = null;
   state.winReason = null;
+  if (autoStart) {
+    addEvent(state, "room_reset", "\u623F\u4E3B\u5F00\u542F\u65B0\u4E00\u5C40\uFF08\u4FDD\u7559\u5F53\u524D\u73A9\u5BB6\u4E0E\u914D\u7F6E\uFF09", now);
+    return startGame(state, {
+      actor: options?.actor,
+      seed: options?.seed,
+      shuffleSeats: options?.shuffleSeats,
+      now
+    });
+  }
   addEvent(state, "room_reset", "\u623F\u95F4\u5DF2\u91CD\u7F6E\u4E3A\u7B49\u5F85\u9636\u6BB5\uFF0C\u4FDD\u7559\u5F53\u524D\u73A9\u5BB6\u4E0E\u914D\u7F6E", now);
   touch(state, now);
   return state;
@@ -956,6 +1056,7 @@ function buildPublicView(state, viewerName) {
     phase: state.phase,
     phaseLabel: PHASE_LABELS[state.phase],
     host: state.host,
+    hasPassword: Boolean(state.password),
     config: { ...state.config },
     configValidation: {
       valid: configValid,
@@ -1049,7 +1150,7 @@ var MAX_REGISTRY_ROOMS = 200;
 var CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, HEAD, POST, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type",
+  "Access-Control-Allow-Headers": "Content-Type, X-Room-Password, X-Room-Password-Encoded",
   "Access-Control-Max-Age": "86400",
   "Cache-Control": "no-store"
 };
@@ -1167,6 +1268,51 @@ function extractConfigPatch(raw) {
   if (typeof obj.ladyOfLake === "boolean") patch.ladyOfLake = obj.ladyOfLake;
   return patch;
 }
+function extractRoomPassword(request, url, body) {
+  if (body && typeof body.password === "string") {
+    const trimmed = body.password.replace(/[\u200B\u200C\uFEFF]/g, "").trim();
+    if (trimmed) return trimmed;
+  }
+  const headerVal = request.headers.get("X-Room-Password");
+  if (headerVal !== null) {
+    let decoded = headerVal;
+    if (request.headers.get("X-Room-Password-Encoded") === "1") {
+      try {
+        decoded = decodeURIComponent(headerVal);
+      } catch {
+        throw new AvalonError(400, "INVALID_ROOM_PASSWORD", "\u623F\u95F4\u5BC6\u7801\u8BF7\u6C42\u5934\u7F16\u7801\u65E0\u6548");
+      }
+    }
+    const trimmed = decoded.replace(/[\u200B\u200C\uFEFF]/g, "").trim();
+    if (trimmed) return trimmed;
+  }
+  const targetUrl = url ?? new URL(request.url);
+  const queryVal = targetUrl.searchParams.get("password");
+  if (queryVal !== null) {
+    const trimmed = queryVal.replace(/[\u200B\u200C\uFEFF]/g, "").trim();
+    if (trimmed) return trimmed;
+  }
+  return null;
+}
+function assertRoomPassword(state, request, url, body) {
+  if (!state.password) {
+    return;
+  }
+  const supplied = extractRoomPassword(request, url, body);
+  if (!supplied) {
+    throw new AvalonError(403, "ROOM_PASSWORD_REQUIRED", "\u8BE5\u623F\u95F4\u5DF2\u8BBE\u7F6E\u5BC6\u7801\uFF0C\u8BF7\u8F93\u5165\u623F\u95F4\u5BC6\u7801\u540E\u518D\u8BD5");
+  }
+  if (supplied !== state.password) {
+    throw new AvalonError(403, "INVALID_PASSWORD", "\u623F\u95F4\u5BC6\u7801\u9519\u8BEF\uFF0C\u8BF7\u91CD\u65B0\u8F93\u5165");
+  }
+}
+function extractActorParam(url, body) {
+  if (body && typeof body.player === "string" && body.player.trim()) {
+    return body.player;
+  }
+  const qp = url.searchParams.get("player");
+  return qp && qp.trim() ? qp : void 0;
+}
 function toRoomSummary(state) {
   return {
     roomId: state.roomId,
@@ -1176,6 +1322,7 @@ function toRoomSummary(state) {
     playerCount: state.players.length,
     players: state.players.map((p) => p.name),
     host: state.host,
+    hasPassword: Boolean(state.password),
     goodWins: state.questHistory.filter((q) => q.passed).length,
     evilWins: state.questHistory.filter((q) => !q.passed).length,
     createdAt: state.createdAt,
@@ -1189,7 +1336,7 @@ function buildDocsPayload(origin) {
     title: "\u963F\u74E6\u9686\u670D\u52A1\u7AEF\u5BA1\u5224\u7A0B\u5E8F HTTP API \u6587\u6863",
     baseUrl: origin,
     transport: "Pure HTTP JSON REST (\u65E0\u957F\u8FDE\u63A5 / \u65E0 WebSocket / \u65E0 SSE)",
-    auth: "\u65E0\u9700\u9274\u6743\uFF08\u901A\u8FC7\u8BF7\u6C42\u4F53\u6216\u67E5\u8BE2\u53C2\u6570\u4E2D\u7684 player \u6635\u79F0\u6807\u8BC6\u8EAB\u4EFD\uFF09",
+    auth: "\u53EF\u9009\u623F\u95F4\u5BC6\u7801\u9274\u6743\uFF08X-Room-Password / body.password / ?password=\uFF09\uFF1B\u73A9\u5BB6\u4E0E\u623F\u4E3B\u6743\u9650\u901A\u8FC7 player \u6635\u79F0\u6807\u8BC6",
     endpoints: [
       { method: "GET", path: "/api/health", desc: "\u670D\u52A1\u5065\u5EB7\u68C0\u67E5" },
       { method: "GET", path: "/api/docs", desc: "\u83B7\u53D6\u672C\u63A5\u53E3\u4E0E\u89C4\u5219\u8BF4\u660E" },
@@ -1197,7 +1344,7 @@ function buildDocsPayload(origin) {
       {
         method: "POST",
         path: "/api/rooms",
-        body: { roomId: "\u53EF\u9009\u81EA\u5B9A\u4E49\u623F\u95F4\u53F7", host: "\u53EF\u9009\u623F\u4E3B\u6635\u79F0", config: "\u53EF\u9009\u914D\u7F6E\u5BF9\u8C61" },
+        body: { roomId: "\u53EF\u9009\u81EA\u5B9A\u4E49\u623F\u95F4\u53F7", host: "\u53EF\u9009\u623F\u4E3B\u6635\u79F0", password: "\u53EF\u9009\u623F\u95F4\u5BC6\u7801\uFF08\u6700\u591A24\u5B57\u7B26\uFF09", config: "\u53EF\u9009\u914D\u7F6E\u5BF9\u8C61" },
         desc: "\u521B\u5EFA\u963F\u74E6\u9686\u623F\u95F4"
       },
       {
@@ -1213,10 +1360,16 @@ function buildDocsPayload(origin) {
       {
         method: "POST",
         path: "/api/rooms/:roomId/join",
-        body: { player: "\u6635\u79F0" },
+        body: { player: "\u6635\u79F0", password: "\u82E5\u8BBE\u5BC6\u7801\u9700\u63D0\u4F9B" },
         desc: "\u52A0\u5165\u623F\u95F4\uFF085-10\u4EBA\uFF0C\u4E25\u683C\u540C\u623F\u5F02\u540D\uFF1B\u5927\u5C0F\u5199/\u5168\u534A\u89D2\u91CD\u590D\u8FD4\u56DE 409 DUPLICATE_PLAYER_NAME\uFF09"
       },
-      { method: "POST", path: "/api/rooms/:roomId/leave", body: { player: "\u6635\u79F0" }, desc: "\u79BB\u5F00\u623F\u95F4\uFF08\u4EC5\u7B49\u5F85\u9636\u6BB5\uFF09" },
+      { method: "POST", path: "/api/rooms/:roomId/leave", body: { player: "\u6635\u79F0" }, desc: "\u79BB\u5F00\u623F\u95F4\uFF08\u7B49\u5F85\u9636\u6BB5\u6216\u672C\u5C40\u7ED3\u675F\u540E\uFF09" },
+      {
+        method: "POST",
+        path: "/api/rooms/:roomId/kick",
+        body: { player: "\u623F\u4E3B\u6635\u79F0", target: "\u88AB\u8E22\u73A9\u5BB6\u6635\u79F0" },
+        desc: "\u623F\u4E3B\u5728\u7B49\u5F85\u9636\u6BB5\u8E22\u51FA\u6307\u5B9A\u73A9\u5BB6\uFF08\u4EC5\u623F\u4E3B\u53EF\u7528\uFF09"
+      },
       {
         method: "POST",
         path: "/api/rooms/:roomId/config",
@@ -1226,8 +1379,8 @@ function buildDocsPayload(origin) {
       {
         method: "POST",
         path: "/api/rooms/:roomId/start",
-        body: { seed: "\u53EF\u9009\u968F\u673A\u79CD\u5B50", shuffleSeats: false, player: "\u53EF\u9009\u89C6\u89D2\u73A9\u5BB6" },
-        desc: "\u53D1\u724C\u5E76\u5F00\u59CB\u6E38\u620F\uFF08\u9700 5-10 \u540D\u73A9\u5BB6\uFF09"
+        body: { player: "\u623F\u4E3B\u6635\u79F0", seed: "\u53EF\u9009\u968F\u673A\u79CD\u5B50", shuffleSeats: false },
+        desc: "\u53D1\u724C\u5E76\u5F00\u59CB\u6E38\u620F\uFF08\u4EC5\u623F\u4E3B\u53EF\u7528\uFF0C\u9700 5-10 \u540D\u73A9\u5BB6\uFF09"
       },
       {
         method: "POST",
@@ -1259,11 +1412,16 @@ function buildDocsPayload(origin) {
         body: { player: "\u523A\u5BA2\u6635\u79F0", target: "\u76EE\u6807\u73A9\u5BB6\u6635\u79F0" },
         desc: "\u597D\u4EBA 3 \u80DC\u540E\uFF0C\u523A\u5BA2\u9009\u62E9\u4E00\u540D\u73A9\u5BB6\u523A\u6740\u6885\u6797"
       },
-      { method: "POST", path: "/api/rooms/:roomId/reset", desc: "\u91CD\u7F6E\u623F\u95F4\u81F3\u7B49\u5F85\u9636\u6BB5\uFF08\u4FDD\u7559\u73A9\u5BB6\u4E0E\u914D\u7F6E\uFF09" },
+      {
+        method: "POST",
+        path: "/api/rooms/:roomId/reset",
+        body: { player: "\u623F\u4E3B\u6635\u79F0", autoStart: false },
+        desc: "\u91CD\u7F6E\u623F\u95F4\u81F3\u7B49\u5F85\u9636\u6BB5\uFF1BautoStart \u4E3A true \u65F6\u76F4\u63A5\u91CD\u6D17\u89D2\u8272\u5F00\u542F\u65B0\u4E00\u5C40\uFF08\u4EC5\u623F\u4E3B\u53EF\u7528\uFF09"
+      },
       {
         method: "DELETE",
         path: "/api/rooms/:roomId",
-        desc: "\u5F7B\u5E95\u5220\u9664\u623F\u95F4\u53CA\u5176\u72B6\u6001\uFF08\u540C\u65F6\u652F\u6301 POST /api/rooms/:roomId/delete\uFF09"
+        desc: "\u89E3\u6563\u5E76\u5F7B\u5E95\u5220\u9664\u623F\u95F4\u53CA\u5176\u72B6\u6001\uFF08\u4EC5\u623F\u4E3B\u53EF\u7528\uFF0C\u540C\u65F6\u652F\u6301 POST /api/rooms/:roomId/delete\uFF09"
       }
     ],
     rulesSummary: {
@@ -1308,6 +1466,9 @@ function applyRoomAction(state, action, body) {
     case "leave":
       leavePlayer(state, body.player);
       return {};
+    case "kick":
+      kickPlayer(state, body.player, body.target);
+      return { viewer };
     case "config": {
       const patch = extractConfigPatch(body.config ?? body) ?? {};
       updateConfig(state, patch);
@@ -1316,7 +1477,7 @@ function applyRoomAction(state, action, body) {
     case "start": {
       const seed = typeof body.seed === "string" ? body.seed : void 0;
       const shuffleSeats = typeof body.shuffleSeats === "boolean" ? body.shuffleSeats : false;
-      startGame(state, { seed, shuffleSeats });
+      startGame(state, { actor: body.player, seed, shuffleSeats });
       return { viewer };
     }
     case "propose":
@@ -1338,9 +1499,13 @@ function applyRoomAction(state, action, body) {
     case "assassinate":
       submitAssassinate(state, body.player, body.target);
       return { viewer };
-    case "reset":
-      resetRoom(state);
+    case "reset": {
+      const autoStart = body.autoStart === true;
+      const seed = typeof body.seed === "string" ? body.seed : void 0;
+      const shuffleSeats = typeof body.shuffleSeats === "boolean" ? body.shuffleSeats : false;
+      resetRoom(state, { actor: body.player, autoStart, seed, shuffleSeats });
       return { viewer };
+    }
     default:
       throw new AvalonError(404, "NOT_FOUND", "API \u8DEF\u5F84\u4E0D\u5B58\u5728");
   }
@@ -1669,7 +1834,11 @@ async function handleCreateRoom(store, request) {
       if (existing) {
         throw new AvalonError(409, "ROOM_EXISTS", `\u623F\u95F4 ${existing.roomId} \u5DF2\u5B58\u5728`);
       }
-      const state = createRoomState(customRoomId, { host, config });
+      const state = createRoomState(customRoomId, {
+        host,
+        password: body.password,
+        config
+      });
       await purgeVoteBlobs(store, customRoomId);
       await store.setJSON(roomKey(customRoomId), state);
       return jsonResponse(
@@ -1689,7 +1858,11 @@ async function handleCreateRoom(store, request) {
       if (existing) {
         return null;
       }
-      const state = createRoomState(candidate, { host, config });
+      const state = createRoomState(candidate, {
+        host,
+        password: body.password,
+        config
+      });
       await purgeVoteBlobs(store, candidate);
       await store.setJSON(roomKey(candidate), state);
       return state;
@@ -1707,14 +1880,17 @@ async function handleCreateRoom(store, request) {
   }
   throw new AvalonError(503, "ROOM_ALLOCATION_FAILED", "\u751F\u6210\u968F\u673A\u623F\u95F4\u53F7\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5");
 }
-async function handleDeleteRoom(store, roomId) {
+async function handleDeleteRoom(store, roomId, request, url) {
   return runRoomSerialized(roomId, async () => {
     const existing = await loadRawRoom(store, roomId);
-    await store.delete(roomKey(roomId));
-    await purgeVoteBlobs(store, roomId);
     if (!existing) {
       throw new AvalonError(404, "ROOM_NOT_FOUND", "\u623F\u95F4\u4E0D\u5B58\u5728\u6216\u5DF2\u88AB\u5220\u9664");
     }
+    const body = request.method === "GET" || request.method === "HEAD" ? {} : await readJsonBody(request);
+    assertRoomPassword(existing, request, url, body);
+    assertCanDeleteRoom(existing, extractActorParam(url, body));
+    await store.delete(roomKey(roomId));
+    await purgeVoteBlobs(store, roomId);
     return jsonResponse({
       ok: true,
       deleted: true,
@@ -1722,10 +1898,11 @@ async function handleDeleteRoom(store, roomId) {
     });
   });
 }
-async function handleConcurrentVote(store, roomId, action, request) {
+async function handleConcurrentVote(store, roomId, action, request, url) {
   return runRoomSerialized(roomId, async () => {
     const current = await requireRoom(store, roomId);
     const body = await readJsonBody(request);
+    assertRoomPassword(current, request, url, body);
     const voteBool = action === "vote" ? parseTeamVote(body) : parseQuestVote(body);
     const cleanPlayer = normalizePlayerName(body.player);
     const probe = structuredClone(current);
@@ -1756,11 +1933,12 @@ async function handleConcurrentVote(store, roomId, action, request) {
     });
   });
 }
-async function handleStandardAction(store, roomId, action, request) {
+async function handleStandardAction(store, roomId, action, request, url) {
   return runRoomSerialized(roomId, async () => {
     const current = await requireRoom(store, roomId);
     const state = structuredClone(current);
     const body = await readJsonBody(request);
+    assertRoomPassword(state, request, url, body);
     const { viewer } = applyRoomAction(state, action, body);
     await store.setJSON(roomKey(roomId), state);
     if (action === "reset") {
@@ -1813,9 +1991,9 @@ async function onRequest(context) {
     const deleteRoomMatch = /^\/api\/rooms\/([^/]+)$/.exec(path);
     if (request.method === "DELETE" && deleteRoomMatch) {
       const roomId = normalizeRoomId(decodeRoomParam(deleteRoomMatch[1]));
-      return await handleDeleteRoom(store, roomId);
+      return await handleDeleteRoom(store, roomId, request, url);
     }
-    const roomMatch = /^\/api\/rooms\/([^/]+)\/(state|judge|join|leave|config|start|propose|vote|quest|lady|assassinate|reset|delete)$/.exec(
+    const roomMatch = /^\/api\/rooms\/([^/]+)\/(state|judge|join|leave|kick|config|start|propose|vote|quest|lady|assassinate|reset|delete)$/.exec(
       path
     );
     if (roomMatch) {
@@ -1827,6 +2005,7 @@ async function onRequest(context) {
         }
         return await runRoomSerialized(roomId, async () => {
           const state = await requireRoom(store, roomId);
+          assertRoomPassword(state, request, url);
           const player = url.searchParams.get("player") ?? void 0;
           return jsonResponse({
             ok: true,
@@ -1840,6 +2019,7 @@ async function onRequest(context) {
         }
         return await runRoomSerialized(roomId, async () => {
           const state = await requireRoom(store, roomId);
+          assertRoomPassword(state, request, url);
           return jsonResponse({
             ok: true,
             state: buildJudgeView(state)
@@ -1850,15 +2030,15 @@ async function onRequest(context) {
         if (request.method !== "DELETE" && request.method !== "POST") {
           throw new AvalonError(405, "METHOD_NOT_ALLOWED", "\u4E0D\u652F\u6301\u7684 HTTP \u65B9\u6CD5");
         }
-        return await handleDeleteRoom(store, roomId);
+        return await handleDeleteRoom(store, roomId, request, url);
       }
       if (request.method !== "POST") {
         throw new AvalonError(405, "METHOD_NOT_ALLOWED", "\u4E0D\u652F\u6301\u7684 HTTP \u65B9\u6CD5");
       }
       if (action === "vote" || action === "quest") {
-        return await handleConcurrentVote(store, roomId, action, request);
+        return await handleConcurrentVote(store, roomId, action, request, url);
       }
-      return await handleStandardAction(store, roomId, action, request);
+      return await handleStandardAction(store, roomId, action, request, url);
     }
     return jsonResponse({ ok: false, code: "NOT_FOUND", error: "API \u8DEF\u5F84\u4E0D\u5B58\u5728" }, 404);
   } catch (err) {

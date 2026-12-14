@@ -1,6 +1,7 @@
 import { getStore } from '@edgeone/pages-blob';
 import {
   AvalonError,
+  assertCanDeleteRoom,
   buildJudgeView,
   buildPublicView,
   createRoomState,
@@ -14,9 +15,11 @@ import {
   MAX_REGISTRY_ROOMS,
   ROOM_TTL_MS,
   applyRoomAction,
+  assertRoomPassword,
   buildDocsPayload,
   decodeRoomParam,
   errorResponse,
+  extractActorParam,
   extractConfigPatch,
   generateRoomId,
   jsonResponse,
@@ -461,7 +464,11 @@ async function handleCreateRoom(store: BlobStore, request: Request): Promise<Res
       if (existing) {
         throw new AvalonError(409, 'ROOM_EXISTS', `房间 ${existing.roomId} 已存在`);
       }
-      const state = createRoomState(customRoomId, { host, config });
+      const state = createRoomState(customRoomId, {
+        host,
+        password: body.password,
+        config,
+      });
       await purgeVoteBlobs(store, customRoomId);
       await store.setJSON(roomKey(customRoomId), state);
       return jsonResponse(
@@ -482,7 +489,11 @@ async function handleCreateRoom(store: BlobStore, request: Request): Promise<Res
       if (existing) {
         return null;
       }
-      const state = createRoomState(candidate, { host, config });
+      const state = createRoomState(candidate, {
+        host,
+        password: body.password,
+        config,
+      });
       await purgeVoteBlobs(store, candidate);
       await store.setJSON(roomKey(candidate), state);
       return state;
@@ -502,15 +513,26 @@ async function handleCreateRoom(store: BlobStore, request: Request): Promise<Res
   throw new AvalonError(503, 'ROOM_ALLOCATION_FAILED', '生成随机房间号失败，请重试');
 }
 
-async function handleDeleteRoom(store: BlobStore, roomId: string): Promise<Response> {
+async function handleDeleteRoom(
+  store: BlobStore,
+  roomId: string,
+  request: Request,
+  url: URL
+): Promise<Response> {
   return runRoomSerialized(roomId, async () => {
     const existing = await loadRawRoom(store, roomId);
-    // Do not swallow primary roomKey delete errors so callers do not get false 200 OK
-    await store.delete(roomKey(roomId));
-    await purgeVoteBlobs(store, roomId);
     if (!existing) {
       throw new AvalonError(404, 'ROOM_NOT_FOUND', '房间不存在或已被删除');
     }
+    const body =
+      request.method === 'GET' || request.method === 'HEAD'
+        ? {}
+        : await readJsonBody(request);
+    assertRoomPassword(existing, request, url, body);
+    assertCanDeleteRoom(existing, extractActorParam(url, body));
+    // Do not swallow primary roomKey delete errors so callers do not get false 200 OK
+    await store.delete(roomKey(roomId));
+    await purgeVoteBlobs(store, roomId);
     return jsonResponse({
       ok: true,
       deleted: true,
@@ -523,11 +545,13 @@ async function handleConcurrentVote(
   store: BlobStore,
   roomId: string,
   action: 'vote' | 'quest',
-  request: Request
+  request: Request,
+  url: URL
 ): Promise<Response> {
   return runRoomSerialized(roomId, async () => {
     const current = await requireRoom(store, roomId);
     const body = await readJsonBody(request);
+    assertRoomPassword(current, request, url, body);
     const voteBool = action === 'vote' ? parseTeamVote(body) : parseQuestVote(body);
     const cleanPlayer = normalizePlayerName(body.player);
     const probe = structuredClone(current);
@@ -567,12 +591,14 @@ async function handleStandardAction(
   store: BlobStore,
   roomId: string,
   action: string,
-  request: Request
+  request: Request,
+  url: URL
 ): Promise<Response> {
   return runRoomSerialized(roomId, async () => {
     const current = await requireRoom(store, roomId);
     const state = structuredClone(current);
     const body = await readJsonBody(request);
+    assertRoomPassword(state, request, url, body);
     const { viewer } = applyRoomAction(state, action, body);
     await store.setJSON(roomKey(roomId), state);
     if (action === 'reset') {
@@ -633,11 +659,11 @@ export async function onRequest(context: EdgeOneContext): Promise<Response> {
     const deleteRoomMatch = /^\/api\/rooms\/([^/]+)$/.exec(path);
     if (request.method === 'DELETE' && deleteRoomMatch) {
       const roomId = normalizeRoomId(decodeRoomParam(deleteRoomMatch[1]));
-      return await handleDeleteRoom(store, roomId);
+      return await handleDeleteRoom(store, roomId, request, url);
     }
 
     const roomMatch =
-      /^\/api\/rooms\/([^/]+)\/(state|judge|join|leave|config|start|propose|vote|quest|lady|assassinate|reset|delete)$/.exec(
+      /^\/api\/rooms\/([^/]+)\/(state|judge|join|leave|kick|config|start|propose|vote|quest|lady|assassinate|reset|delete)$/.exec(
         path
       );
 
@@ -651,6 +677,7 @@ export async function onRequest(context: EdgeOneContext): Promise<Response> {
         }
         return await runRoomSerialized(roomId, async () => {
           const state = await requireRoom(store, roomId);
+          assertRoomPassword(state, request, url);
           const player = url.searchParams.get('player') ?? undefined;
           return jsonResponse({
             ok: true,
@@ -665,6 +692,7 @@ export async function onRequest(context: EdgeOneContext): Promise<Response> {
         }
         return await runRoomSerialized(roomId, async () => {
           const state = await requireRoom(store, roomId);
+          assertRoomPassword(state, request, url);
           return jsonResponse({
             ok: true,
             state: buildJudgeView(state),
@@ -676,7 +704,7 @@ export async function onRequest(context: EdgeOneContext): Promise<Response> {
         if (request.method !== 'DELETE' && request.method !== 'POST') {
           throw new AvalonError(405, 'METHOD_NOT_ALLOWED', '不支持的 HTTP 方法');
         }
-        return await handleDeleteRoom(store, roomId);
+        return await handleDeleteRoom(store, roomId, request, url);
       }
 
       if (request.method !== 'POST') {
@@ -684,10 +712,10 @@ export async function onRequest(context: EdgeOneContext): Promise<Response> {
       }
 
       if (action === 'vote' || action === 'quest') {
-        return await handleConcurrentVote(store, roomId, action, request);
+        return await handleConcurrentVote(store, roomId, action, request, url);
       }
 
-      return await handleStandardAction(store, roomId, action, request);
+      return await handleStandardAction(store, roomId, action, request, url);
     }
 
     return jsonResponse({ ok: false, code: 'NOT_FOUND', error: 'API 路径不存在' }, 404);

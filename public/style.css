@@ -187,6 +187,7 @@ label {
 }
 
 input[type="text"],
+input[type="password"],
 select {
   width: 100%;
   padding: 8px 11px;
@@ -200,8 +201,13 @@ select {
 }
 
 input[type="text"]:focus,
+input[type="password"]:focus,
 select:focus {
   border-color: var(--gold);
+}
+
+.home-password-row {
+  margin-top: 6px;
 }
 
 .form-group {
@@ -1123,6 +1129,46 @@ select:focus {
 .btn-full {
   width: 100%;
   min-height: 44px;
+}
+
+.finished-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.finished-secondary-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.kick-btn {
+  appearance: none;
+  padding: 1px 6px;
+  min-height: 20px;
+  border-radius: 5px;
+  font-size: 0.68rem;
+  font-weight: 600;
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  background: rgba(248, 113, 113, 0.14);
+  color: #fecaca;
+  cursor: pointer;
+}
+
+.kick-btn:hover {
+  background: rgba(248, 113, 113, 0.26);
+}
+
+.modal-card-sm {
+  max-width: 420px;
+}
+
+.password-error {
+  margin: 4px 0 0;
+  font-size: 0.8rem;
+  color: #fca5a5;
 }
 
 .lady-banner {

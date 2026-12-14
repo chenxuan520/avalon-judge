@@ -95,6 +95,7 @@ export interface RoomState {
   version: number;
   phase: Phase;
   host: string | null;
+  password?: string | null;
   config: GameConfig;
   players: Player[];
   questNumber: number;
@@ -183,6 +184,7 @@ export interface PublicView {
   phase: Phase;
   phaseLabel: string;
   host: string | null;
+  hasPassword: boolean;
   config: GameConfig;
   configValidation: {
     valid: boolean;
@@ -399,6 +401,23 @@ export function normalizePlayerKey(name: string): string {
     .toLowerCase();
 }
 
+export function normalizeRoomPassword(raw: unknown): string | null {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  if (typeof raw !== 'string') {
+    throw new AvalonError(400, 'INVALID_ROOM_PASSWORD', '房间密码必须是字符串');
+  }
+  const trimmed = raw.replace(/[\u200B\u200C\uFEFF]/g, '').trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (trimmed.length > 24) {
+    throw new AvalonError(400, 'INVALID_ROOM_PASSWORD', '房间密码不能超过 24 个字符');
+  }
+  return trimmed;
+}
+
 export function defaultAutoRoles(playerCount: number): Role[] {
   switch (playerCount) {
     case 5:
@@ -553,6 +572,27 @@ function findPlayer(state: RoomState, playerName: string): Player {
   return found;
 }
 
+export function assertHost(state: RoomState, actor: unknown, actionLabel: string): string {
+  if (!state.host) {
+    throw new AvalonError(409, 'NO_HOST', '当前房间暂无房主');
+  }
+  let cleanActor = '';
+  if (typeof actor === 'string') {
+    cleanActor = actor.replace(/[\u200B\u200C\uFEFF]/g, '').trim();
+  }
+  if (!cleanActor || cleanActor !== state.host) {
+    throw new AvalonError(403, 'NOT_HOST', `仅房主「${state.host}」可以${actionLabel}`);
+  }
+  return cleanActor;
+}
+
+export function assertCanDeleteRoom(state: RoomState, actor?: unknown): void {
+  if (!state.host) {
+    return;
+  }
+  assertHost(state, actor, '解散房间');
+}
+
 function advanceQuest(state: RoomState, now: number): void {
   state.questNumber += 1;
   state.leaderIndex = (state.leaderIndex + 1) % state.players.length;
@@ -572,9 +612,10 @@ function advanceQuest(state: RoomState, now: number): void {
 
 export function createRoomState(
   roomId: string,
-  options?: { host?: string; config?: Partial<GameConfig>; now?: number }
+  options?: { host?: string; config?: Partial<GameConfig>; password?: unknown; now?: number }
 ): RoomState {
   const now = options?.now ?? Date.now();
+  const password = normalizeRoomPassword(options?.password);
   const state: RoomState = {
     roomId,
     createdAt: now,
@@ -582,6 +623,7 @@ export function createRoomState(
     version: 1,
     phase: 'lobby',
     host: null,
+    password,
     config: { ...DEFAULT_CONFIG },
     players: [],
     questNumber: 0,
@@ -598,7 +640,14 @@ export function createRoomState(
     assassination: null,
     winner: null,
     winReason: null,
-    events: [{ seq: 1, type: 'room_created', message: `房间 ${roomId} 已创建`, timestamp: now }],
+    events: [
+      {
+        seq: 1,
+        type: 'room_created',
+        message: `房间 ${roomId} 已创建${password ? '（密码房间）' : ''}`,
+        timestamp: now,
+      },
+    ],
   };
 
   if (options?.config) {
@@ -644,21 +693,55 @@ export function joinPlayer(state: RoomState, name: unknown, now = Date.now()): R
 
 export function leavePlayer(state: RoomState, name: unknown, now = Date.now()): RoomState {
   const cleanName = normalizePlayerName(name);
-  if (state.phase !== 'lobby') {
-    throw new AvalonError(409, 'GAME_ALREADY_STARTED', '游戏进行中无法退出房间');
+  if (state.phase !== 'lobby' && state.phase !== 'finished') {
+    throw new AvalonError(409, 'GAME_ALREADY_STARTED', '对局进行中无法退出房间（可在等待阶段或本局结束后退出）');
   }
   const index = state.players.findIndex((p) => p.name === cleanName);
   if (index === -1) {
     throw new AvalonError(404, 'PLAYER_NOT_FOUND', `玩家「${cleanName}」不在房间中`);
   }
+  const wasHost = state.host === cleanName;
   state.players.splice(index, 1);
   state.players.forEach((p, idx) => {
     p.seat = idx;
   });
-  if (state.host === cleanName) {
+  if (wasHost) {
     state.host = state.players[0]?.name ?? null;
   }
-  addEvent(state, 'player_left', `玩家「${cleanName}」离开了房间（当前 ${state.players.length} 人）`, now);
+  const hostSuffix = wasHost && state.host ? `，房主已移交至「${state.host}」` : '';
+  addEvent(state, 'player_left', `玩家「${cleanName}」离开了房间${hostSuffix}（当前 ${state.players.length} 人）`, now);
+  touch(state, now);
+  return state;
+}
+
+export function kickPlayer(
+  state: RoomState,
+  actor: unknown,
+  target: unknown,
+  now = Date.now()
+): RoomState {
+  if (state.phase !== 'lobby') {
+    throw new AvalonError(409, 'GAME_ALREADY_STARTED', '游戏已经开始，仅可在等待阶段踢出玩家');
+  }
+  const hostName = assertHost(state, actor, '踢出玩家');
+  const cleanTarget = normalizePlayerName(target);
+  if (cleanTarget === hostName) {
+    throw new AvalonError(400, 'CANNOT_KICK_SELF', '房主不能踢出自己，如需离开请点击退出或解散房间');
+  }
+  const index = state.players.findIndex((p) => p.name === cleanTarget);
+  if (index === -1) {
+    throw new AvalonError(404, 'PLAYER_NOT_FOUND', `玩家「${cleanTarget}」不在房间中`);
+  }
+  state.players.splice(index, 1);
+  state.players.forEach((p, idx) => {
+    p.seat = idx;
+  });
+  addEvent(
+    state,
+    'player_kicked',
+    `房主「${hostName}」将玩家「${cleanTarget}」移出了房间（当前 ${state.players.length} 人）`,
+    now
+  );
   touch(state, now);
   return state;
 }
@@ -726,11 +809,14 @@ export function updateConfig(
 
 export function startGame(
   state: RoomState,
-  options?: { seed?: string; shuffleSeats?: boolean; now?: number }
+  options?: { actor?: unknown; seed?: string; shuffleSeats?: boolean; now?: number }
 ): RoomState {
   const now = options?.now ?? Date.now();
   if (state.phase !== 'lobby') {
     throw new AvalonError(409, 'GAME_ALREADY_STARTED', '游戏已经开始');
+  }
+  if (state.host || state.players.length > 0) {
+    assertHost(state, options?.actor, '开始游戏');
   }
   const n = state.players.length;
   if (n < 5 || n > 10) {
@@ -1231,7 +1317,27 @@ export function submitAssassinate(
   return state;
 }
 
-export function resetRoom(state: RoomState, now = Date.now()): RoomState {
+export function resetRoom(
+  state: RoomState,
+  options?: { actor?: unknown; autoStart?: boolean; seed?: string; shuffleSeats?: boolean; now?: number }
+): RoomState {
+  const now = options?.now ?? Date.now();
+  const autoStart = Boolean(options?.autoStart);
+  if (state.host || autoStart || state.players.length > 0) {
+    assertHost(state, options?.actor, autoStart ? '开启新一局' : '重置房间');
+  }
+  if (autoStart) {
+    const n = state.players.length;
+    if (n < 5 || n > 10) {
+      throw new AvalonError(
+        400,
+        'INVALID_PLAYER_COUNT',
+        `当前房间仅剩 ${n} 名玩家，需要 5 至 10 名玩家才能直接开局（请先回到等待房补充玩家）`
+      );
+    }
+    buildRolePool(n, state.config);
+  }
+
   state.phase = 'lobby';
   state.players = state.players.map((p, idx) => ({
     name: p.name,
@@ -1253,6 +1359,17 @@ export function resetRoom(state: RoomState, now = Date.now()): RoomState {
   state.assassination = null;
   state.winner = null;
   state.winReason = null;
+
+  if (autoStart) {
+    addEvent(state, 'room_reset', '房主开启新一局（保留当前玩家与配置）', now);
+    return startGame(state, {
+      actor: options?.actor,
+      seed: options?.seed,
+      shuffleSeats: options?.shuffleSeats,
+      now,
+    });
+  }
+
   addEvent(state, 'room_reset', '房间已重置为等待阶段，保留当前玩家与配置', now);
   touch(state, now);
   return state;
@@ -1371,6 +1488,7 @@ export function buildPublicView(state: RoomState, viewerName?: string): PublicVi
     phase: state.phase,
     phaseLabel: PHASE_LABELS[state.phase],
     host: state.host,
+    hasPassword: Boolean(state.password),
     config: { ...state.config },
     configValidation: {
       valid: configValid,

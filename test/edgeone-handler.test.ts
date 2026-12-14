@@ -130,7 +130,7 @@ async function createFivePlayerStartedRoom(players: string[], seed = 'unit-seed'
 
   const started = await callApi(`/api/rooms/${roomId}/start`, {
     method: 'POST',
-    body: { seed },
+    body: { player: players[0], seed },
   });
   expect(started.res.status).toBe(200);
   return { roomId, state: started.json!.state };
@@ -361,7 +361,7 @@ describe('EdgeOne handler & Blob concurrency', () => {
     for (const p of ['P2', 'P3', 'P4', 'P5']) {
       await callApi(`/api/rooms/${roomId}/join`, { method: 'POST', body: { player: p } });
     }
-    const started = await callApi(`/api/rooms/${roomId}/start`, { method: 'POST', body: { seed: 'c1' } });
+    const started = await callApi(`/api/rooms/${roomId}/start`, { method: 'POST', body: { player: 'HostA', seed: 'c1' } });
     await callApi(`/api/rooms/${roomId}/propose`, {
       method: 'POST',
       body: { player: started.json!.state.currentLeader, team: ['HostA', 'P2'] },
@@ -436,7 +436,7 @@ describe('EdgeOne handler & Blob concurrency', () => {
         throw new Error('Simulated COS delete failure');
       }
     };
-    const failedDel = await callApi(`/api/rooms/${roomId}`, { method: 'DELETE' });
+    const failedDel = await callApi(`/api/rooms/${roomId}?player=H1`, { method: 'DELETE' });
     expect(failedDel.res.status).toBe(500);
     expect(failedDel.json!.error).toBe('服务器内部错误');
   });
@@ -468,16 +468,24 @@ describe('EdgeOne handler & Blob concurrency', () => {
       body: { player: 'Alice' },
     });
     expect(left.res.status).toBe(200);
+    expect(left.json!.state.host).toBe('P2');
     const rejoined = await callApi(`/api/rooms/${roomId}/join`, {
       method: 'POST',
       body: { player: 'Alice' },
     });
     expect(rejoined.res.status).toBe(200);
 
-    // Start game and propose a team
+    // Original host Alice transferred host to P2 on leave, so P2 starts (Alice gets 403)
+    const oldHostStart = await callApi(`/api/rooms/${roomId}/start`, {
+      method: 'POST',
+      body: { player: 'Alice', seed: 'blind-http' },
+    });
+    expect(oldHostStart.res.status).toBe(403);
+    expect(oldHostStart.json!.code).toBe('NOT_HOST');
+
     const started = await callApi(`/api/rooms/${roomId}/start`, {
       method: 'POST',
-      body: { seed: 'blind-http' },
+      body: { player: 'P2', seed: 'blind-http' },
     });
     expect(started.res.status).toBe(200);
     await callApi(`/api/rooms/${roomId}/propose`, {
@@ -521,5 +529,176 @@ describe('EdgeOne handler & Blob concurrency', () => {
       P5: false,
       Alice: false,
     });
+  });
+
+  it('enforces optional Unicode room password, host-only start/kick/reset/delete, finished leave, and autoStart purge', async () => {
+    const preflight = await callApi('/api/rooms', { method: 'OPTIONS' });
+    expect(preflight.res.status).toBe(204);
+    expect(preflight.res.headers.get('access-control-allow-headers')).toContain('X-Room-Password-Encoded');
+
+    const pw = '密语#2026';
+    const encodedHeaders = {
+      'X-Room-Password': encodeURIComponent(pw),
+      'X-Room-Password-Encoded': '1',
+    };
+
+    const tooLongPw = await callApi('/api/rooms', {
+      method: 'POST',
+      body: { host: 'Host1', password: 'p'.repeat(25) },
+    });
+    expect(tooLongPw.res.status).toBe(400);
+    expect(tooLongPw.json!.code).toBe('INVALID_ROOM_PASSWORD');
+
+    const created = await callApi('/api/rooms', {
+      method: 'POST',
+      body: { host: 'Host1', password: pw },
+    });
+    expect(created.res.status).toBe(201);
+    expect(created.json!.state.hasPassword).toBe(true);
+    expect(created.text).not.toContain(pw);
+    const roomId = created.json!.roomId as string;
+
+    // Room list exposes hasPassword=true and never leaks plaintext password
+    const listRes = await callApi('/api/rooms');
+    const summary = (listRes.json!.rooms as Array<{ roomId: string; hasPassword: boolean }>).find(
+      (r) => r.roomId === roomId
+    );
+    expect(summary?.hasPassword).toBe(true);
+    expect(listRes.text).not.toContain(pw);
+
+    // Missing or wrong password denied across endpoints
+    const missingState = await callApi(`/api/rooms/${roomId}/state`);
+    expect(missingState.res.status).toBe(403);
+    expect(missingState.json!.code).toBe('ROOM_PASSWORD_REQUIRED');
+
+    const wrongJudge = await callApi(`/api/rooms/${roomId}/judge`, {
+      headers: { 'X-Room-Password': 'wrong' },
+    });
+    expect(wrongJudge.res.status).toBe(403);
+    expect(wrongJudge.json!.code).toBe('INVALID_PASSWORD');
+
+    const wrongJoin = await callApi(`/api/rooms/${roomId}/join`, {
+      method: 'POST',
+      body: { player: 'P2', password: 'wrong' },
+    });
+    expect(wrongJoin.res.status).toBe(403);
+    expect(wrongJoin.json!.code).toBe('INVALID_PASSWORD');
+
+    const wrongDel = await callApi(`/api/rooms/${roomId}?player=Host1`, {
+      method: 'DELETE',
+    });
+    expect(wrongDel.res.status).toBe(403);
+    expect(wrongDel.json!.code).toBe('ROOM_PASSWORD_REQUIRED');
+    expect(activeStore.data.has(`rooms/${roomId}.json`)).toBe(true);
+
+    // Valid Unicode password header works; join 5 players + extra target to kick
+    for (const p of ['P2', 'P3', 'P4', 'P5', 'KickMe']) {
+      const joined = await callApi(`/api/rooms/${roomId}/join`, {
+        method: 'POST',
+        headers: encodedHeaders,
+        body: { player: p },
+      });
+      expect(joined.res.status).toBe(200);
+    }
+
+    // Host-only kick
+    const nonHostKick = await callApi(`/api/rooms/${roomId}/kick`, {
+      method: 'POST',
+      headers: encodedHeaders,
+      body: { player: 'P2', target: 'KickMe' },
+    });
+    expect(nonHostKick.res.status).toBe(403);
+    expect(nonHostKick.json!.code).toBe('NOT_HOST');
+
+    const hostKick = await callApi(`/api/rooms/${roomId}/kick`, {
+      method: 'POST',
+      headers: encodedHeaders,
+      body: { player: 'Host1', target: 'KickMe' },
+    });
+    expect(hostKick.res.status).toBe(200);
+    expect(hostKick.json!.state.playerCount).toBe(5);
+
+    // Host-only start & delete
+    const nonHostStart = await callApi(`/api/rooms/${roomId}/start`, {
+      method: 'POST',
+      headers: encodedHeaders,
+      body: { player: 'P2', seed: 'pw-seed-1' },
+    });
+    expect(nonHostStart.res.status).toBe(403);
+    expect(nonHostStart.json!.code).toBe('NOT_HOST');
+
+    const nonHostDelete = await callApi(
+      `/api/rooms/${roomId}?player=P2&password=${encodeURIComponent(pw)}`,
+      { method: 'DELETE' }
+    );
+    expect(nonHostDelete.res.status).toBe(403);
+    expect(nonHostDelete.json!.code).toBe('NOT_HOST');
+    expect(activeStore.data.has(`rooms/${roomId}.json`)).toBe(true);
+
+    const started = await callApi(`/api/rooms/${roomId}/start`, {
+      method: 'POST',
+      headers: encodedHeaders,
+      body: { player: 'Host1', seed: 'pw-seed-1' },
+    });
+    expect(started.res.status).toBe(200);
+
+    // Play 3 failed quests to reach finished
+    const judge = await callApi(`/api/rooms/${roomId}/judge`, { headers: encodedHeaders });
+    expect(judge.res.status).toBe(200);
+    expect(judge.text).not.toContain(pw);
+    const roles = judge.json!.state.allRoles as Array<{ name: string; alignment: string }>;
+    const evil = roles.filter((r) => r.alignment === 'evil').map((r) => r.name);
+    const good = roles.filter((r) => r.alignment === 'good').map((r) => r.name);
+    let state = started.json!.state;
+    for (const qSize of [2, 3, 2]) {
+      const team = [evil[0], ...good.slice(0, qSize - 1)];
+      await callApi(`/api/rooms/${roomId}/propose`, {
+        method: 'POST',
+        headers: encodedHeaders,
+        body: { player: state.currentLeader, team },
+      });
+      for (const p of state.players) {
+        await callApi(`/api/rooms/${roomId}/vote`, {
+          method: 'POST',
+          headers: encodedHeaders,
+          body: { player: p.name, approve: true },
+        });
+      }
+      const resQ1 = await callApi(`/api/rooms/${roomId}/quest`, {
+        method: 'POST',
+        headers: encodedHeaders,
+        body: { player: evil[0], success: false },
+      });
+      state = resQ1.json!.state;
+      for (const g of good.slice(0, qSize - 1)) {
+        const resQ = await callApi(`/api/rooms/${roomId}/quest`, {
+          method: 'POST',
+          headers: encodedHeaders,
+          body: { player: g, success: true },
+        });
+        state = resQ.json!.state;
+      }
+    }
+    expect(state.phase).toBe('finished');
+
+    // Host autoStart resets directly into Game 2 and preserves password
+    const autoStarted = await callApi(`/api/rooms/${roomId}/reset`, {
+      method: 'POST',
+      headers: encodedHeaders,
+      body: { player: 'Host1', autoStart: true, seed: 'pw-seed-2' },
+    });
+    expect(autoStarted.res.status).toBe(200);
+    expect(autoStarted.json!.state.phase).toBe('team_select');
+    expect(autoStarted.json!.state.hasPassword).toBe(true);
+    expect(autoStarted.text).not.toContain(pw);
+
+    // Host dissolves room cleanly with valid password
+    const hostDel = await callApi(`/api/rooms/${roomId}?player=Host1`, {
+      method: 'DELETE',
+      headers: encodedHeaders,
+    });
+    expect(hostDel.res.status).toBe(200);
+    expect(hostDel.json!.deleted).toBe(true);
+    expect(activeStore.data.has(`rooms/${roomId}.json`)).toBe(false);
   });
 });

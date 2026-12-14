@@ -3,7 +3,61 @@
 const STORAGE_NICKNAME_KEY = 'avalon_judge_nickname';
 const STORAGE_AUTOREFRESH_KEY = 'avalon_judge_autorefresh';
 const SESSION_JOINED_ROOMS_KEY = 'avalon_judge_joined_rooms';
+const SESSION_ROOM_PASSWORDS_KEY = 'avalon_judge_room_passwords';
 const IDLE_AUTO_PAUSE_MS = 20 * 60 * 1000;
+
+function getRoomPasswords() {
+  try {
+    const raw = sessionStorage.getItem(SESSION_ROOM_PASSWORDS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function getRoomPassword(roomId) {
+  const cleanRoom = String(roomId || '').trim().toUpperCase();
+  if (!cleanRoom) return '';
+  return getRoomPasswords()[cleanRoom] || '';
+}
+
+function rememberRoomPassword(roomId, password) {
+  const cleanRoom = String(roomId || '').trim().toUpperCase();
+  const cleanPw = String(password || '').replace(/[\u200B\u200C\uFEFF]/g, '').trim();
+  if (!cleanRoom || !cleanPw) return;
+  try {
+    const map = getRoomPasswords();
+    map[cleanRoom] = cleanPw;
+    sessionStorage.setItem(SESSION_ROOM_PASSWORDS_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function forgetRoomPassword(roomId) {
+  const cleanRoom = String(roomId || '').trim().toUpperCase();
+  if (!cleanRoom) return;
+  try {
+    const map = getRoomPasswords();
+    if (Object.prototype.hasOwnProperty.call(map, cleanRoom)) {
+      delete map[cleanRoom];
+      sessionStorage.setItem(SESSION_ROOM_PASSWORDS_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function encodePasswordHeaders(password) {
+  const clean = String(password ?? '').replace(/[\u200B\u200C\uFEFF]/g, '').trim();
+  if (!clean) return {};
+  return {
+    'X-Room-Password': encodeURIComponent(clean),
+    'X-Room-Password-Encoded': '1',
+  };
+}
 
 function getJoinedRooms() {
   try {
@@ -119,8 +173,10 @@ const el = {
   roomView: document.getElementById('roomView'),
   nicknameInput: document.getElementById('nicknameInput'),
   customRoomIdInput: document.getElementById('customRoomIdInput'),
+  createPasswordInput: document.getElementById('createPasswordInput'),
   createRoomBtn: document.getElementById('createRoomBtn'),
   joinRoomIdInput: document.getElementById('joinRoomIdInput'),
+  joinPasswordInput: document.getElementById('joinPasswordInput'),
   joinRoomBtn: document.getElementById('joinRoomBtn'),
   refreshRoomsBtn: document.getElementById('refreshRoomsBtn'),
   roomsList: document.getElementById('roomsList'),
@@ -128,6 +184,7 @@ const el = {
   roomCodeText: document.getElementById('roomCodeText'),
   phaseBadge: document.getElementById('phaseBadge'),
   playerCountBadge: document.getElementById('playerCountBadge'),
+  roomLockBadge: document.getElementById('roomLockBadge'),
   currentPlayerBadge: document.getElementById('currentPlayerBadge'),
   copyInviteBtn: document.getElementById('copyInviteBtn'),
   perspectiveSelect: document.getElementById('perspectiveSelect'),
@@ -139,6 +196,7 @@ const el = {
   resumePollBtn: document.getElementById('resumePollBtn'),
   openRulesInRoomBtn: document.getElementById('openRulesInRoomBtn'),
   openJudgeBtn: document.getElementById('openJudgeBtn'),
+  deleteMenuDivider: document.getElementById('deleteMenuDivider'),
   deleteCurrentRoomBtn: document.getElementById('deleteCurrentRoomBtn'),
   backHomeBtn: document.getElementById('backHomeBtn'),
 
@@ -170,6 +228,15 @@ const el = {
   openRulesFromHomeBtn: document.getElementById('openRulesFromHomeBtn'),
   rulesModal: document.getElementById('rulesModal'),
   closeRulesBtn: document.getElementById('closeRulesBtn'),
+
+  passwordModal: document.getElementById('passwordModal'),
+  passwordModalTitle: document.getElementById('passwordModalTitle'),
+  passwordModalDesc: document.getElementById('passwordModalDesc'),
+  passwordModalInput: document.getElementById('passwordModalInput'),
+  passwordModalError: document.getElementById('passwordModalError'),
+  confirmPasswordBtn: document.getElementById('confirmPasswordBtn'),
+  cancelPasswordBtn: document.getElementById('cancelPasswordBtn'),
+  closePasswordBtn: document.getElementById('closePasswordBtn'),
 };
 
 function escapeHtml(value) {
@@ -200,11 +267,29 @@ function showToast(message, type = 'info') {
   }, 3600);
 }
 
+function extractRoomIdFromApiPath(path) {
+  const m = /^\/api\/rooms\/([^/?]+)/.exec(String(path || ''));
+  if (!m) return '';
+  try {
+    return decodeURIComponent(m[1]).trim().toUpperCase();
+  } catch {
+    return '';
+  }
+}
+
 async function apiFetch(path, options = {}) {
+  const targetRoomId = options.roomId || extractRoomIdFromApiPath(path);
+  const autoPwHeaders =
+    options.password !== undefined
+      ? encodePasswordHeaders(options.password)
+      : targetRoomId
+        ? encodePasswordHeaders(getRoomPassword(targetRoomId))
+        : {};
   const fetchOptions = {
     method: options.method || 'GET',
     headers: {
       ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...autoPwHeaders,
       ...(options.headers || {}),
     },
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
@@ -219,6 +304,50 @@ async function apiFetch(path, options = {}) {
     throw err;
   }
   return data;
+}
+
+let activePasswordResolver = null;
+function closePasswordModal(result = null) {
+  if (el.passwordModal) el.passwordModal.classList.add('hidden');
+  const resolver = activePasswordResolver;
+  activePasswordResolver = null;
+  if (resolver) resolver(result);
+}
+
+function openPasswordModal({ roomId, message, errorMessage = '' } = {}) {
+  if (!el.passwordModal) return Promise.resolve(null);
+  if (activePasswordResolver) {
+    activePasswordResolver(null);
+    activePasswordResolver = null;
+  }
+  el.passwordModalTitle.textContent = roomId ? `房间 ${roomId} 需要密码` : '输入房间密码';
+  el.passwordModalDesc.textContent = message || '该房间已设置密码，验证后即可继续操作。';
+  el.passwordModalInput.value = '';
+  if (errorMessage) {
+    el.passwordModalError.textContent = errorMessage;
+    el.passwordModalError.classList.remove('hidden');
+  } else {
+    el.passwordModalError.textContent = '';
+    el.passwordModalError.classList.add('hidden');
+  }
+  el.passwordModal.classList.remove('hidden');
+  setTimeout(() => {
+    el.passwordModalInput?.focus();
+  }, 20);
+  return new Promise((resolve) => {
+    activePasswordResolver = resolve;
+  });
+}
+
+function submitPasswordModal() {
+  const val = el.passwordModalInput ? el.passwordModalInput.value.trim() : '';
+  if (!val) {
+    el.passwordModalError.textContent = '请输入房间密码';
+    el.passwordModalError.classList.remove('hidden');
+    el.passwordModalInput?.focus();
+    return;
+  }
+  closePasswordModal(val);
 }
 
 function syncUrlRoom(roomId) {
@@ -297,7 +426,7 @@ function stopPolling() {
 
 function scheduleNextPoll() {
   stopPolling();
-  if (!appState.roomId || !appState.autoRefresh || document.hidden) {
+  if (!appState.roomId || !appState.autoRefresh || document.hidden || activePasswordResolver) {
     updatePollingUi();
     return;
   }
@@ -313,7 +442,14 @@ function scheduleNextPoll() {
   const scheduledRoom = appState.roomId;
   appState.pollTimer = setTimeout(async () => {
     appState.pollTimer = null;
-    if (appState.roomId !== scheduledRoom || !appState.autoRefresh || document.hidden) return;
+    if (
+      appState.roomId !== scheduledRoom ||
+      !appState.autoRefresh ||
+      document.hidden ||
+      activePasswordResolver
+    ) {
+      return;
+    }
     if (!appState.isFetching && !appState.isSubmitting) {
       await refreshRoomState({ silent: true });
     } else {
@@ -347,63 +483,119 @@ function renderRoomsList(rooms) {
     el.roomsList.innerHTML = '<div class="empty-state">暂无活跃房间，点击左侧创建一个新房间吧</div>';
     return;
   }
+  const joined = getJoinedRooms();
   el.roomsList.innerHTML = rooms
-    .map(
-      (r) => `
+    .map((r) => {
+      const canDissolve = !r.host || joined[r.roomId] === r.host;
+      return `
       <div class="room-row">
         <div class="room-row-info">
           <div>
             <strong>${escapeHtml(r.roomId)}</strong>
             <span class="pill pill-muted">${escapeHtml(r.phaseLabel)}</span>
+            ${r.hasPassword ? '<span class="pill pill-muted" title="已设置密码">密码</span>' : ''}
           </div>
           <div class="muted-text">
-            ${r.playerCount} 人 · 好人 ${r.goodWins} : ${r.evilWins} 坏人 · 更新于 ${escapeHtml(formatTime(r.updatedAt))}
+            ${r.host ? `房主 ${escapeHtml(r.host)} · ` : ''}${r.playerCount} 人 · 好人 ${r.goodWins} : ${r.evilWins} 坏人 · 更新于 ${escapeHtml(formatTime(r.updatedAt))}
           </div>
         </div>
         <div class="room-row-actions">
           <button class="btn btn-secondary btn-sm enter-room-btn" type="button" data-room-id="${escapeHtml(r.roomId)}">
             进入
           </button>
-          <button class="btn btn-danger btn-sm delete-room-btn" type="button" data-room-id="${escapeHtml(r.roomId)}">
-            删除
-          </button>
+          ${
+            canDissolve
+              ? `<button class="btn btn-danger btn-sm delete-room-btn" type="button" data-room-id="${escapeHtml(
+                  r.roomId
+                )}">解散</button>`
+              : ''
+          }
         </div>
       </div>
-    `
-    )
+    `;
+    })
     .join('');
 }
 
-async function deleteRoom(roomId, fromRoomView = false) {
+async function deleteRoom(roomId, fromRoomView = false, options = {}) {
   const cleanRoom = String(roomId || '').trim().toUpperCase();
   if (!cleanRoom || appState.isSubmitting) return;
-  if (!window.confirm(`确定要彻底删除房间 ${cleanRoom} 吗？删除后对局数据将无法恢复。`)) {
+  const { skipConfirm = false, passwordOverride } = options;
+  if (
+    !skipConfirm &&
+    !window.confirm(`确定要解散并彻底删除房间 ${cleanRoom} 吗？解散后所有玩家将退出且对局数据无法恢复。`)
+  ) {
     return;
   }
   const deletingCurrent = fromRoomView || appState.roomId === cleanRoom;
+  const actorName = deletingCurrent
+    ? appState.playerName || getJoinedRooms()[cleanRoom] || ''
+    : getJoinedRooms()[cleanRoom] || appState.homeNickname || '';
   if (deletingCurrent) {
     stopPolling();
     appState.latestStateSeq += 1;
   }
   appState.isSubmitting = true;
   try {
-    await apiFetch(`/api/rooms/${encodeURIComponent(cleanRoom)}`, { method: 'DELETE' });
+    const deleteUrl = `/api/rooms/${encodeURIComponent(cleanRoom)}${
+      actorName ? `?player=${encodeURIComponent(actorName)}` : ''
+    }`;
+    await apiFetch(deleteUrl, {
+      method: 'DELETE',
+      ...(passwordOverride !== undefined ? { password: passwordOverride } : {}),
+    });
     forgetJoinedRoom(cleanRoom);
-    showToast(`房间 ${cleanRoom} 已删除`, 'success');
+    forgetRoomPassword(cleanRoom);
+    showToast(`房间 ${cleanRoom} 已解散`, 'success');
     if (fromRoomView || appState.roomId === cleanRoom) {
       leaveToHome();
     } else {
       await loadRoomsList();
     }
   } catch (err) {
+    if (err.code === 'ROOM_PASSWORD_REQUIRED' || err.code === 'INVALID_PASSWORD') {
+      forgetRoomPassword(cleanRoom);
+      appState.isSubmitting = false;
+      const enteredPw = await openPasswordModal({
+        roomId: cleanRoom,
+        message: '解散该密码房间前需要验证密码。',
+        errorMessage:
+          err.code === 'INVALID_PASSWORD' || passwordOverride ? '房间密码错误，请重新输入' : '',
+      });
+      if (enteredPw) {
+        return deleteRoom(cleanRoom, fromRoomView, {
+          skipConfirm: true,
+          passwordOverride: enteredPw,
+        });
+      }
+      if (
+        deletingCurrent &&
+        appState.roomId === cleanRoom &&
+        !appState.pollTimer &&
+        appState.autoRefresh &&
+        !document.hidden &&
+        !appState.pollPausedIdle
+      ) {
+        scheduleNextPoll();
+      }
+      return;
+    }
     if (deletingCurrent && (err.code === 'ROOM_NOT_FOUND' || err.status === 404)) {
       forgetJoinedRoom(cleanRoom);
-      showToast('该房间已不存在或已被删除', 'info');
+      forgetRoomPassword(cleanRoom);
+      showToast('该房间已不存在或已被解散', 'info');
       leaveToHome();
       return;
     }
     showToast(err.message, 'error');
-    if (deletingCurrent && appState.roomId === cleanRoom && !appState.pollTimer && appState.autoRefresh && !document.hidden && !appState.pollPausedIdle) {
+    if (
+      deletingCurrent &&
+      appState.roomId === cleanRoom &&
+      !appState.pollTimer &&
+      appState.autoRefresh &&
+      !document.hidden &&
+      !appState.pollPausedIdle
+    ) {
       scheduleNextPoll();
     }
   } finally {
@@ -423,8 +615,11 @@ async function enterRoom(roomId, rawOptions = {}) {
     blockOnConflict = false,
     fromInvite = false,
     fromRoomList = false,
+    password,
   } = opts;
 
+  const candidatePw =
+    typeof password === 'string' ? password.trim() : getRoomPassword(cleanRoom);
   const ownedName = getJoinedRooms()[cleanRoom] || '';
   const rawInputNickname = el.nicknameInput.value.trim();
   const hasExplicitIdentity =
@@ -436,7 +631,9 @@ async function enterRoom(roomId, rawOptions = {}) {
   const enterSeq = ++appState.latestStateSeq;
 
   try {
-    let data = await apiFetch(buildStateUrl(cleanRoom, initialQueryPlayer));
+    let data = await apiFetch(buildStateUrl(cleanRoom, initialQueryPlayer), {
+      password: candidatePw,
+    });
     if (enterSeq !== appState.latestStateSeq) return;
 
     let targetPlayer = '';
@@ -455,10 +652,17 @@ async function enterRoom(roomId, rawOptions = {}) {
           try {
             data = await apiFetch(`/api/rooms/${encodeURIComponent(cleanRoom)}/join`, {
               method: 'POST',
+              password: candidatePw,
               body: { player: nickname },
             });
           } catch (joinErr) {
             if (enterSeq !== appState.latestStateSeq) return;
+            if (
+              joinErr.code === 'ROOM_PASSWORD_REQUIRED' ||
+              joinErr.code === 'INVALID_PASSWORD'
+            ) {
+              throw joinErr;
+            }
             showToast(joinErr.message, 'error');
             if (joinErr.code === 'DUPLICATE_PLAYER_NAME' && el.nicknameInput) {
               el.nicknameInput.focus();
@@ -484,6 +688,7 @@ async function enterRoom(roomId, rawOptions = {}) {
             try {
               data = await apiFetch(`/api/rooms/${encodeURIComponent(cleanRoom)}/join`, {
                 method: 'POST',
+                password: candidatePw,
                 body: { player: nickname },
               });
               if (enterSeq !== appState.latestStateSeq) return;
@@ -498,7 +703,7 @@ async function enterRoom(roomId, rawOptions = {}) {
                 joinErr.code === 'ROOM_FULL' ||
                 joinErr.code === 'GAME_ALREADY_STARTED'
               ) {
-                data = await apiFetch(buildStateUrl(cleanRoom, ''));
+                data = await apiFetch(buildStateUrl(cleanRoom, ''), { password: candidatePw });
                 if (enterSeq !== appState.latestStateSeq) return;
                 if (joinErr.code === 'ROOM_FULL') {
                   conflictNotice = '房间人数已满（10人），当前为旁观视角';
@@ -540,7 +745,9 @@ async function enterRoom(roomId, rawOptions = {}) {
         targetPlayer = resolvedPlayer.name;
         if (ownedPlayer) rememberJoinedRoom(cleanRoom, resolvedPlayer.name);
         if (resolvedPlayer.name !== initialQueryPlayer) {
-          data = await apiFetch(buildStateUrl(cleanRoom, resolvedPlayer.name));
+          data = await apiFetch(buildStateUrl(cleanRoom, resolvedPlayer.name), {
+            password: candidatePw,
+          });
           if (enterSeq !== appState.latestStateSeq) return;
         }
       } else {
@@ -549,6 +756,13 @@ async function enterRoom(roomId, rawOptions = {}) {
     }
 
     if (enterSeq !== appState.latestStateSeq) return;
+
+    if (data.state.hasPassword && candidatePw) {
+      rememberRoomPassword(cleanRoom, candidatePw);
+    }
+    if (el.joinPasswordInput && !fromInvite) {
+      el.joinPasswordInput.value = '';
+    }
 
     appState.roomId = cleanRoom;
     appState.playerName = targetPlayer;
@@ -568,6 +782,26 @@ async function enterRoom(roomId, rawOptions = {}) {
     startPolling();
   } catch (err) {
     if (enterSeq !== appState.latestStateSeq) return;
+    if (err.code === 'ROOM_PASSWORD_REQUIRED' || err.code === 'INVALID_PASSWORD') {
+      forgetRoomPassword(cleanRoom);
+      const enteredPw = await openPasswordModal({
+        roomId: cleanRoom,
+        message: `加入或查看房间 ${cleanRoom} 需要验证密码。`,
+        errorMessage:
+          err.code === 'INVALID_PASSWORD' || candidatePw ? '房间密码错误，请重新输入' : '',
+      });
+      if (enterSeq !== appState.latestStateSeq) return;
+      if (enteredPw) {
+        return enterRoom(cleanRoom, { ...opts, password: enteredPw });
+      }
+      if (appState.roomId === cleanRoom) {
+        leaveToHome();
+      } else if (!appState.roomId) {
+        syncUrlRoom(null);
+        loadRoomsList();
+      }
+      return;
+    }
     showToast(err.message, 'error');
     if (appState.roomId === cleanRoom) {
       leaveToHome();
@@ -598,6 +832,7 @@ function leaveToHome() {
   appState.playerName = appState.homeNickname;
   el.nicknameInput.value = appState.homeNickname;
   el.judgeModal.classList.add('hidden');
+  closePasswordModal(null);
   if (el.roomMoreMenu) el.roomMoreMenu.open = false;
   syncUrlRoom(null);
   el.appShell.classList.remove('in-room');
@@ -628,10 +863,29 @@ async function refreshRoomState({ silent = false, manual = false } = {}) {
     ) {
       return;
     }
-    const prevVersion = appState.roomState?.version;
-    const prevPhase = appState.roomState?.phase;
+    const prevState = appState.roomState;
+    const prevVersion = prevState?.version;
+    const prevPhase = prevState?.phase;
     const changed = prevVersion !== data.state.version;
     appState.roomState = data.state;
+
+    const hadOwnedSeat = getJoinedRooms()[targetRoom];
+    const wasSeatedPreviously = Boolean(
+      prevState && prevState.players?.some((p) => p.name === targetPlayer)
+    );
+    const stillSeatedNow = Boolean(data.state.players?.some((p) => p.name === targetPlayer));
+    if (
+      wasSeatedPreviously &&
+      !stillSeatedNow &&
+      data.state.phase === 'lobby' &&
+      hadOwnedSeat === targetPlayer
+    ) {
+      forgetJoinedRoom(targetRoom);
+      appState.playerName = '';
+      appState.suggestedSeatName = suggestUniqueNickname(data.state.players);
+      showToast('你已被房主移出房间', 'error');
+    }
+
     if (prevPhase !== data.state.phase) {
       appState.selectedTeam = [];
       appState.selectedTarget = '';
@@ -639,7 +893,7 @@ async function refreshRoomState({ silent = false, manual = false } = {}) {
         appState.showIdentity = false;
         appState.judgeConfirmed = false;
         el.judgeModal.classList.add('hidden');
-      } else if (prevPhase === 'lobby') {
+      } else if (prevPhase === 'lobby' || prevPhase === 'finished') {
         appState.showIdentity = Boolean(data.state.privateView);
         appState.judgeConfirmed = false;
         el.judgeModal.classList.add('hidden');
@@ -671,8 +925,28 @@ async function refreshRoomState({ silent = false, manual = false } = {}) {
     ) {
       return;
     }
+    if (err.code === 'ROOM_PASSWORD_REQUIRED' || err.code === 'INVALID_PASSWORD') {
+      forgetRoomPassword(targetRoom);
+      stopPolling();
+      appState.isFetching = false;
+      const enteredPw = await openPasswordModal({
+        roomId: targetRoom,
+        message: '继续查看房间状态需要验证房间密码。',
+        errorMessage: err.code === 'INVALID_PASSWORD' ? '房间密码错误，请重新输入' : '',
+      });
+      if (reqSeq !== appState.latestStateSeq || appState.roomId !== targetRoom) return;
+      if (enteredPw) {
+        rememberRoomPassword(targetRoom, enteredPw);
+        await refreshRoomState({ silent: false, manual: false });
+      } else {
+        leaveToHome();
+      }
+      return;
+    }
     if (err.code === 'ROOM_NOT_FOUND' || err.status === 404) {
-      showToast('该房间已不存在或已被删除', 'error');
+      forgetJoinedRoom(targetRoom);
+      forgetRoomPassword(targetRoom);
+      showToast('该房间已不存在或已被解散', 'error');
       leaveToHome();
       return;
     }
@@ -695,7 +969,8 @@ async function refreshRoomState({ silent = false, manual = false } = {}) {
       !appState.isFetching &&
       !appState.pollTimer &&
       appState.autoRefresh &&
-      !document.hidden
+      !document.hidden &&
+      !activePasswordResolver
     ) {
       scheduleNextPoll();
     } else if (appState.roomId === targetRoom) {
@@ -726,7 +1001,7 @@ async function runRoomAction(endpoint, body, successMessage) {
         appState.showIdentity = false;
         appState.judgeConfirmed = false;
         el.judgeModal.classList.add('hidden');
-      } else if (prevPhase === 'lobby') {
+      } else if (prevPhase === 'lobby' || prevPhase === 'finished') {
         appState.showIdentity = Boolean(data.state.privateView);
         appState.judgeConfirmed = false;
         el.judgeModal.classList.add('hidden');
@@ -738,8 +1013,15 @@ async function runRoomAction(endpoint, body, successMessage) {
     return true;
   } catch (err) {
     if (appState.roomId !== targetRoom) return false;
+    if (err.code === 'ROOM_PASSWORD_REQUIRED' || err.code === 'INVALID_PASSWORD') {
+      forgetRoomPassword(targetRoom);
+      showToast(err.message, 'error');
+      return false;
+    }
     if (err.code === 'ROOM_NOT_FOUND' || err.status === 404) {
-      showToast('该房间已不存在或已被删除', 'error');
+      forgetJoinedRoom(targetRoom);
+      forgetRoomPassword(targetRoom);
+      showToast('该房间已不存在或已被解散', 'error');
       leaveToHome();
       return false;
     }
@@ -783,6 +1065,9 @@ function renderRoom() {
   el.roomCodeText.textContent = s.roomId;
   el.phaseBadge.textContent = s.phaseLabel;
   el.playerCountBadge.textContent = `${s.playerCount}人`;
+  if (el.roomLockBadge) {
+    el.roomLockBadge.classList.toggle('hidden', !s.hasPassword);
+  }
   el.versionBadge.textContent = `v${s.version}`;
   el.scoreSummaryText.innerHTML = `<span style="color:var(--good)">好人 ${s.goodWins}</span> : <span style="color:var(--evil)">${s.evilWins} 坏人</span>`;
   if (s.phase !== 'lobby' && s.plannedRoles && s.plannedRoles.length) {
@@ -800,6 +1085,13 @@ function renderRoom() {
   if (el.currentPlayerBadge) {
     el.currentPlayerBadge.textContent = mePlayer ? mePlayer.name : '旁观';
     el.currentPlayerBadge.classList.toggle('is-spectator', !mePlayer);
+  }
+  const canDissolve = !s.host || appState.playerName === s.host;
+  if (el.deleteCurrentRoomBtn) {
+    el.deleteCurrentRoomBtn.classList.toggle('hidden', !canDissolve);
+  }
+  if (el.deleteMenuDivider) {
+    el.deleteMenuDivider.classList.toggle('hidden', !canDissolve);
   }
 
   const seatedNames = new Set(s.players.map((p) => p.name));
@@ -965,6 +1257,7 @@ function renderActionPanel(s) {
       : '';
 
   if (s.phase === 'lobby') {
+    const isHost = Boolean(s.host && appState.playerName === s.host);
     el.actionTitle.textContent = '等待阶段 · 人员与板子配置';
     const isAuto = s.config.mode === 'auto';
     const suggestedValue = appState.suggestedSeatName || suggestUniqueNickname(s.players);
@@ -982,9 +1275,16 @@ function renderActionPanel(s) {
         </div>`;
 
     const botBtnHtml =
-      s.playerCount < 5
+      isHost && s.playerCount < 5
         ? `<button id="fillBotsBtn" class="btn btn-secondary" type="button">补齐测试玩家至 5 人</button>`
         : '';
+    const startBtnHtml = isHost
+      ? `<button id="startGameBtn" class="btn btn-primary" type="button" ${
+          s.configValidation.valid ? '' : 'disabled'
+        }>发牌并开始游戏</button>`
+      : `<p class="muted-text" style="margin:4px 0 0">当前房主为「${escapeHtml(
+          s.host || '暂无'
+        )}」，仅房主可点击开始或解散房间。</p>`;
 
     el.actionBody.innerHTML = `
       ${conflictHtml}
@@ -1047,9 +1347,7 @@ function renderActionPanel(s) {
       <div class="action-buttons">
         ${joinBtnHtml}
         ${botBtnHtml}
-        <button id="startGameBtn" class="btn btn-primary" type="button" ${
-          s.configValidation.valid ? '' : 'disabled'
-        }>发牌并开始游戏</button>
+        ${startBtnHtml}
       </div>
     `;
     return;
@@ -1288,6 +1586,39 @@ function renderActionPanel(s) {
   }
 
   // finished
+  const isHost = Boolean(s.host && appState.playerName === s.host);
+  const isSeated = Boolean(me);
+  const canDissolve = !s.host || isHost;
+  const finishedButtonsHtml = isHost
+    ? `
+      <div class="finished-actions">
+        ${
+          s.playerCount >= 5
+            ? '<button id="playAgainBtn" class="btn btn-primary btn-full" type="button">再来一局（直接发牌）</button>'
+            : `<p class="muted-text" style="margin:0;color:#fbbf24">当前房间仅剩 ${s.playerCount} 人（不足 5 人），请先回到等待房补充玩家后再开局</p>`
+        }
+        <div class="finished-secondary-row">
+          <button id="resetToLobbyBtn" class="btn btn-secondary" type="button">回到等待房</button>
+          ${isSeated ? '<button id="exitAfterGameBtn" class="btn btn-ghost" type="button">退出房间</button>' : ''}
+          ${canDissolve ? '<button id="dissolveAfterGameBtn" class="btn btn-danger" type="button">解散房间</button>' : ''}
+        </div>
+      </div>
+    `
+    : `
+      <div class="finished-actions">
+        <p class="muted-text" style="margin:0">${
+          s.host ? `等待房主「${escapeHtml(s.host)}」开启新一局或回到等待房` : '当前房间暂无房主'
+        }</p>
+        <div class="finished-secondary-row">
+          ${
+            isSeated
+              ? '<button id="exitAfterGameBtn" class="btn btn-secondary" type="button">退出房间</button>'
+              : '<button id="backHomeFromFinishedBtn" class="btn btn-secondary" type="button">返回大厅</button>'
+          }
+          ${canDissolve ? '<button id="dissolveAfterGameBtn" class="btn btn-danger" type="button">解散房间</button>' : ''}
+        </div>
+      </div>
+    `;
   el.actionTitle.textContent = '终局裁决 · 全场复盘';
   el.actionBody.innerHTML = `
     <div class="winner-banner ${s.winner}">
@@ -1343,14 +1674,13 @@ function renderActionPanel(s) {
         </tbody>
       </table>
     </div>
-    <div class="action-buttons">
-      <button id="resetRoomBtn" class="btn btn-primary btn-full" type="button">再来一局（保留玩家）</button>
-    </div>
+    ${finishedButtonsHtml}
   `;
 }
 
 function renderPlayersList(s) {
   el.ladyStatusText.textContent = s.ladyHolder ? `女神：${s.ladyHolder}` : '';
+  const isHostViewer = Boolean(s.host && appState.playerName === s.host);
   const isBlindTeamVoting = s.phase === 'team_vote';
   const lastProposal =
     !isBlindTeamVoting && s.phase !== 'lobby' && s.proposalHistory && s.proposalHistory.length
@@ -1360,7 +1690,16 @@ function renderPlayersList(s) {
   el.playersList.innerHTML = s.players
     .map((p) => {
       const tags = [];
-      if (s.phase === 'lobby' && p.isHost) tags.push('<span class="mini-tag">房主</span>');
+      if ((s.phase === 'lobby' || s.phase === 'finished') && p.isHost) {
+        tags.push('<span class="mini-tag">房主</span>');
+      }
+      if (s.phase === 'lobby' && isHostViewer && p.name !== s.host) {
+        tags.push(
+          `<button type="button" class="kick-btn" data-player="${escapeHtml(
+            p.name
+          )}" title="将该玩家移出房间">踢出</button>`
+        );
+      }
       if (p.isLeader) tags.push('<span class="mini-tag leader">队长</span>');
       if (p.isOnProposedTeam) tags.push('<span class="mini-tag team">出队</span>');
       if (s.phase === 'quest_vote' && p.isOnProposedTeam && p.hasSubmittedQuest) {
@@ -1611,6 +1950,7 @@ el.createRoomBtn.addEventListener('click', async () => {
   if (appState.isSubmitting) return;
   const nickname = el.nicknameInput.value.trim() || '玩家1';
   const customId = el.customRoomIdInput.value.trim().toUpperCase();
+  const password = el.createPasswordInput ? el.createPasswordInput.value.trim() : '';
   appState.isSubmitting = true;
   try {
     const data = await apiFetch('/api/rooms', {
@@ -1618,14 +1958,17 @@ el.createRoomBtn.addEventListener('click', async () => {
       body: {
         host: nickname,
         ...(customId ? { roomId: customId } : {}),
+        ...(password ? { password } : {}),
       },
     });
     const canonicalHost = data.state?.host || nickname;
     setHomeNickname(canonicalHost);
     el.customRoomIdInput.value = '';
+    if (el.createPasswordInput) el.createPasswordInput.value = '';
     rememberJoinedRoom(data.roomId, canonicalHost);
-    await enterRoom(data.roomId, { autoJoin: false });
-    showToast(`房间 ${data.roomId} 创建成功`, 'success');
+    if (password) rememberRoomPassword(data.roomId, password);
+    await enterRoom(data.roomId, { autoJoin: false, password });
+    showToast(`房间 ${data.roomId} 创建成功${password ? '（已设密码）' : ''}`, 'success');
   } catch (err) {
     showToast(err.message, 'error');
   } finally {
@@ -1637,13 +1980,30 @@ el.customRoomIdInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') el.createRoomBtn.click();
 });
 
+if (el.createPasswordInput) {
+  el.createPasswordInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') el.createRoomBtn.click();
+  });
+}
+
 el.joinRoomBtn.addEventListener('click', () => {
-  enterRoom(el.joinRoomIdInput.value, { autoJoin: true, blockOnConflict: true });
+  const password = el.joinPasswordInput ? el.joinPasswordInput.value.trim() : '';
+  enterRoom(el.joinRoomIdInput.value, {
+    autoJoin: true,
+    blockOnConflict: true,
+    ...(password ? { password } : {}),
+  });
 });
 
 el.joinRoomIdInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') el.joinRoomBtn.click();
 });
+
+if (el.joinPasswordInput) {
+  el.joinPasswordInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') el.joinRoomBtn.click();
+  });
+}
 
 el.refreshRoomsBtn.addEventListener('click', () => loadRoomsList());
 
@@ -1700,13 +2060,28 @@ if (el.resumePollBtn) {
 
 el.copyInviteBtn.addEventListener('click', async () => {
   const shareUrl = `${window.location.origin}/?room=${encodeURIComponent(appState.roomId)}`;
+  const hasPw = Boolean(appState.roomState?.hasPassword);
   try {
     await navigator.clipboard.writeText(shareUrl);
-    showToast('邀请链接已复制到剪贴板', 'success');
+    showToast(
+      hasPw ? '邀请链接已复制（密码房间，请同时告知好友房间密码）' : '邀请链接已复制到剪贴板',
+      'success'
+    );
   } catch {
     showToast(`邀请链接：${shareUrl}`, 'info');
   }
 });
+
+if (el.playersList) {
+  el.playersList.addEventListener('click', async (e) => {
+    const kickBtn = e.target.closest('.kick-btn');
+    if (!kickBtn) return;
+    const target = kickBtn.dataset.player;
+    if (!target || appState.isSubmitting) return;
+    if (!window.confirm(`确定将玩家「${target}」踢出房间吗？`)) return;
+    await runRoomAction('kick', { target }, `已将「${target}」移出房间`);
+  });
+}
 
 el.backHomeBtn.addEventListener('click', () => leaveToHome());
 el.deleteCurrentRoomBtn.addEventListener('click', () => {
@@ -1915,11 +2290,30 @@ el.actionBody.addEventListener('click', async (e) => {
     await runRoomAction('lady', { target: appState.selectedTarget }, '已完成湖中女神查验');
   } else if (btn.id === 'submitAssassinateBtn') {
     await runRoomAction('assassinate', { target: appState.selectedTarget }, '刺杀判定已完成');
-  } else if (btn.id === 'resetRoomBtn') {
+  } else if (btn.id === 'playAgainBtn') {
+    appState.judgeConfirmed = false;
+    el.judgeModal.classList.add('hidden');
+    await runRoomAction(
+      'reset',
+      { autoStart: true },
+      '新一局已开始！已为你展示新的秘密身份'
+    );
+  } else if (btn.id === 'resetToLobbyBtn' || btn.id === 'resetRoomBtn') {
     appState.showIdentity = false;
     appState.judgeConfirmed = false;
     el.judgeModal.classList.add('hidden');
-    await runRoomAction('reset', {}, '房间已重置，可开始新一局');
+    await runRoomAction('reset', { autoStart: false }, '房间已重置，可开始新一局');
+  } else if (btn.id === 'exitAfterGameBtn') {
+    const prevRoom = appState.roomId;
+    const ok = await runRoomAction('leave', {}, '已退出房间');
+    if (ok) {
+      forgetJoinedRoom(prevRoom);
+      leaveToHome();
+    }
+  } else if (btn.id === 'dissolveAfterGameBtn') {
+    await deleteRoom(appState.roomId, true);
+  } else if (btn.id === 'backHomeFromFinishedBtn') {
+    leaveToHome();
   }
 });
 
@@ -2005,8 +2399,31 @@ el.rulesModal.addEventListener('click', (e) => {
   }
 });
 
+if (el.confirmPasswordBtn) {
+  el.confirmPasswordBtn.addEventListener('click', () => submitPasswordModal());
+}
+if (el.passwordModalInput) {
+  el.passwordModalInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') submitPasswordModal();
+  });
+}
+if (el.cancelPasswordBtn) {
+  el.cancelPasswordBtn.addEventListener('click', () => closePasswordModal(null));
+}
+if (el.closePasswordBtn) {
+  el.closePasswordBtn.addEventListener('click', () => closePasswordModal(null));
+}
+if (el.passwordModal) {
+  el.passwordModal.addEventListener('click', (e) => {
+    if (e.target === el.passwordModal) closePasswordModal(null);
+  });
+}
+
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
+    if (el.passwordModal && !el.passwordModal.classList.contains('hidden')) {
+      closePasswordModal(null);
+    }
     if (!el.rulesModal.classList.contains('hidden')) closeRulesModal();
     if (!el.judgeModal.classList.contains('hidden')) el.judgeModal.classList.add('hidden');
     if (el.roomMoreMenu && el.roomMoreMenu.open) el.roomMoreMenu.open = false;
@@ -2014,7 +2431,7 @@ document.addEventListener('keydown', (e) => {
 });
 
 function handleWindowWake() {
-  if (document.hidden || !appState.roomId || !appState.autoRefresh) return;
+  if (document.hidden || !appState.roomId || !appState.autoRefresh || activePasswordResolver) return;
   const now = Date.now();
   if (now - appState.lastWakeFetchAt < 1500) {
     if (!appState.pollTimer && !appState.isFetching && !appState.pollPausedIdle) {

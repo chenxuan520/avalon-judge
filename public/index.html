@@ -58,6 +58,15 @@
             />
             <button id="joinRoomBtn" class="btn btn-secondary" type="button">加入</button>
           </div>
+          <div class="home-password-row">
+            <input
+              id="joinPasswordInput"
+              type="password"
+              maxlength="24"
+              placeholder="房间密码（无密码可留空）"
+              autocomplete="off"
+            />
+          </div>
 
           <div class="divider-label">创建新房间</div>
           <div class="inline-row compact-inline">
@@ -69,6 +78,15 @@
               autocomplete="off"
             />
             <button id="createRoomBtn" class="btn btn-primary" type="button">创建房间</button>
+          </div>
+          <div class="home-password-row">
+            <input
+              id="createPasswordInput"
+              type="password"
+              maxlength="24"
+              placeholder="设置房间密码（可留空，最多24位）"
+              autocomplete="new-password"
+            />
           </div>
         </section>
 
@@ -128,6 +146,7 @@ curl -X POST https://avalon.011203.xyz/api/rooms/ROOM1/assassinate -d '{"player"
             <span class="copy-glyph" aria-hidden="true">复制</span>
           </button>
           <span class="pill pill-muted compact-pill" id="playerCountBadge">0人</span>
+          <span class="pill pill-muted compact-pill hidden" id="roomLockBadge" title="该房间已设置密码">密码</span>
         </div>
 
         <div class="topbar-right">
@@ -147,8 +166,8 @@ curl -X POST https://avalon.011203.xyz/api/rooms/ROOM1/assassinate -d '{"player"
               </label>
               <button id="openRulesInRoomBtn" class="menu-item" type="button">角色与规则说明</button>
               <button id="openJudgeBtn" class="menu-item" type="button">裁判上帝视角</button>
-              <div class="menu-divider"></div>
-              <button id="deleteCurrentRoomBtn" class="menu-item menu-item-danger" type="button">删除房间</button>
+              <div id="deleteMenuDivider" class="menu-divider"></div>
+              <button id="deleteCurrentRoomBtn" class="menu-item menu-item-danger" type="button">解散房间</button>
             </div>
           </details>
         </div>
@@ -471,7 +490,7 @@ curl -X POST https://avalon.011203.xyz/api/rooms/ROOM1/assassinate -d '{"player"
 
       <div id="rulesTabFlow" class="rules-tab-panel hidden">
         <ol class="rules-flow-list">
-          <li><strong>入座与确认板子（等待阶段）</strong>：5–10 名玩家输入昵称入座，配置经典或自定义板子及是否启用「湖中女神」，房主或任意玩家点击开局。</li>
+          <li><strong>入座与确认板子（等待阶段）</strong>：5–10 名玩家输入昵称入座（若设密码需先验证），房主可在开局前配置板子或踢出占位玩家；仅房主可点击开局或解散房间。</li>
           <li><strong>查看秘密身份与夜间视野</strong>：发牌后系统将默认为你展开当前秘密身份卡与夜间信息（所有人视角互不泄露，列表均按座位号升序排序以防顺序泄密，可随时点击「隐藏身份」防窥）。</li>
           <li><strong>队长选人发车（team_select）</strong>：当前队长按本轮规定人数选择出队玩家并提交提名。</li>
           <li><strong>全员公投（team_vote）</strong>：所有玩家秘密投票「赞成」或「反对」。全员投完后统一公开票型：<strong>严格过半数赞成</strong>才发车（平票算否决）。若未通过，流局计数 +1 并由下一位玩家担任队长；<strong>同一轮连续 5 次流局，坏人阵营直接获胜</strong>。</li>
@@ -481,7 +500,7 @@ curl -X POST https://avalon.011203.xyz/api/rooms/ROOM1/assassinate -d '{"player"
             <ul>
               <li>坏人率先破坏 3 次任务，或连续 5 次组队流局 → <strong>坏人阵营获胜</strong>。</li>
               <li>好人率先完成 3 次任务 → 进入<strong>刺客刺杀阶段</strong>，刺客指定 1 名玩家刺杀：刺中梅林则<strong>坏人逆转获胜</strong>，未刺中则<strong>好人获胜</strong>（若配置无刺客则好人直接获胜）。</li>
-              <li>终局后自动公开全场所有角色，并可点击「再来一局」保留玩家与配置重新开局。</li>
+              <li>终局后自动公开全场所有角色，房主可一键点击「再来一局（直接发牌）」、「回到等待房」或「解散房间」，各玩家也可直接退出房间。</li>
             </ul>
           </li>
         </ol>
@@ -501,6 +520,32 @@ curl -X POST https://avalon.011203.xyz/api/rooms/ROOM1/assassinate -d '{"player"
         <button id="confirmRevealJudgeBtn" class="btn btn-danger" type="button">确认查看上帝视角</button>
       </div>
       <div id="judgeModalContent" class="judge-content hidden"></div>
+    </div>
+  </div>
+
+  <!-- Room Password Modal -->
+  <div id="passwordModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="passwordModalTitle">
+    <div class="modal-card modal-card-sm">
+      <div class="modal-header">
+        <h3 id="passwordModalTitle">输入房间密码</h3>
+        <button id="closePasswordBtn" class="btn btn-ghost btn-sm" type="button">取消</button>
+      </div>
+      <p id="passwordModalDesc" class="muted-text" style="margin-top:0">该房间已设置密码，验证后即可进入。</p>
+      <div class="form-group" style="margin-top:10px">
+        <label for="passwordModalInput">房间密码</label>
+        <input
+          id="passwordModalInput"
+          type="password"
+          maxlength="24"
+          placeholder="请输入房间密码"
+          autocomplete="off"
+        />
+      </div>
+      <p id="passwordModalError" class="password-error hidden"></p>
+      <div class="action-buttons" style="justify-content:flex-end">
+        <button id="cancelPasswordBtn" class="btn btn-ghost" type="button">取消</button>
+        <button id="confirmPasswordBtn" class="btn btn-primary" type="button">确认</button>
+      </div>
     </div>
   </div>
 
