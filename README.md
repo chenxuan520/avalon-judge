@@ -98,8 +98,11 @@ curl "https://avalon.011203.xyz/api/rooms/ROOM1/state?player=%E7%8E%A9%E5%AE%B61
 
 ## 本地开发与验证
 
+> 协作者与 AI Agent 请先阅读 [AGENTS.md](./AGENTS.md)，了解架构红线、**较大改动的独立 Reviewer 审查制度**、双平台避坑规范及完整开发部署流程。
+
 ```bash
 npm install
+npm run build:edgeone
 npm run typecheck
 npm test
 npm run dev
