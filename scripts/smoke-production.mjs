@@ -40,6 +40,16 @@ async function main() {
   const js = await req('/app.js');
   assert(js.status === 200, `GET /app.js expected 200, got ${js.status}`);
 
+  for (const imgName of ['merlin', 'percival', 'servant', 'assassin', 'morgana', 'mordred', 'oberon', 'minion', 'lady']) {
+    const imgRes = await fetch(`${BASE_URL}/roles/${imgName}.webp`);
+    assert(imgRes.status === 200, `GET /roles/${imgName}.webp expected 200, got ${imgRes.status}`);
+    assert(
+      (imgRes.headers.get('content-type') || '').includes('image/webp'),
+      `GET /roles/${imgName}.webp expected image/webp, got ${imgRes.headers.get('content-type')}`
+    );
+    await imgRes.arrayBuffer();
+  }
+
   // 2. Health & Docs & 404 check
   const health = await req('/api/health');
   assert(health.status === 200 && health.json?.ok === true, 'Health check failed');

@@ -611,6 +611,87 @@ select:focus {
   border-color: rgba(248, 113, 113, 0.45);
 }
 
+.identity-layout {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+}
+
+.identity-portrait {
+  width: 120px;
+  height: 120px;
+  border-radius: 12px;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 1px solid var(--border-subtle);
+  background: #090e18;
+}
+
+.identity-reveal.good .identity-portrait {
+  border-color: rgba(56, 189, 248, 0.55);
+  box-shadow: 0 8px 20px rgba(56, 189, 248, 0.16);
+}
+
+.identity-reveal.evil .identity-portrait {
+  border-color: rgba(248, 113, 113, 0.55);
+  box-shadow: 0 8px 20px rgba(248, 113, 113, 0.16);
+}
+
+.identity-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.lady-banner {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px;
+  border-radius: 12px;
+  background: #0d1424;
+  border: 1px solid rgba(192, 132, 252, 0.4);
+  margin-bottom: 12px;
+}
+
+.lady-portrait {
+  width: 76px;
+  height: 76px;
+  border-radius: 10px;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 1px solid rgba(192, 132, 252, 0.55);
+  box-shadow: 0 6px 16px rgba(192, 132, 252, 0.18);
+}
+
+.role-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.role-mini-avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 7px;
+  object-fit: cover;
+  border: 1px solid var(--border-soft);
+  flex-shrink: 0;
+}
+
+@media (max-width: 560px) {
+  .identity-layout {
+    flex-direction: column;
+    align-items: center;
+    text-align: left;
+  }
+  .identity-main {
+    width: 100%;
+  }
+  .lady-banner {
+    align-items: flex-start;
+  }
+}
+
 .identity-top {
   display: flex;
   align-items: center;
@@ -996,6 +1077,16 @@ select:focus {
   color: var(--evil);
 }
 
+.rules-section-title.neutral-title {
+  color: #e9d5ff;
+}
+
+.pill-lady {
+  background: rgba(192, 132, 252, 0.18);
+  color: #e9d5ff;
+  border: 1px solid rgba(192, 132, 252, 0.42);
+}
+
 .rules-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1015,6 +1106,43 @@ select:focus {
 
 .role-guide-card.evil {
   border-color: rgba(248, 113, 113, 0.35);
+}
+
+.role-guide-card.neutral {
+  border-color: rgba(192, 132, 252, 0.42);
+}
+
+.role-guide-layout {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+}
+
+.role-guide-img {
+  width: 84px;
+  height: 84px;
+  border-radius: 10px;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 1px solid var(--border-soft);
+  background: #090e18;
+}
+
+.role-guide-card.good .role-guide-img {
+  border-color: rgba(56, 189, 248, 0.45);
+}
+
+.role-guide-card.evil .role-guide-img {
+  border-color: rgba(248, 113, 113, 0.45);
+}
+
+.role-guide-card.neutral .role-guide-img {
+  border-color: rgba(192, 132, 252, 0.55);
+}
+
+.role-guide-content {
+  flex: 1;
+  min-width: 0;
 }
 
 .role-guide-head {

@@ -263,38 +263,53 @@ curl -X POST https://avalon.011203.xyz/api/rooms/ROOM1/assassinate -d '{"player"
         <h4 class="rules-section-title good-title">好人阵营（亚瑟方 · 仅可投任务成功）</h4>
         <div class="rules-grid">
           <div class="role-guide-card good">
-            <div class="role-guide-head">
-              <strong>梅林（Merlin）</strong>
-              <span class="pill pill-good">核心神职</span>
-            </div>
-            <p>你知道除莫德雷德之外的所有坏人身份，需要隐晦引导好人组队完成任务，同时隐藏自己避免最终被刺杀。</p>
-            <div class="role-guide-meta">
-              <span><strong>夜间可见：</strong>刺客、莫甘娜、奥伯伦、爪牙（看不到莫德雷德）</span>
-              <span><strong>会被谁看到：</strong>派西维尔（与莫甘娜一同作为候选出现）</span>
-            </div>
-          </div>
-
-          <div class="role-guide-card good">
-            <div class="role-guide-head">
-              <strong>派西维尔（Percival）</strong>
-              <span class="pill pill-good">神职</span>
-            </div>
-            <p>你能同时看到梅林和莫甘娜，但系统会按座位顺序统一标注为候选，需要通过发言辨别并保护真梅林。</p>
-            <div class="role-guide-meta">
-              <span><strong>夜间可见：</strong>梅林与莫甘娜（不区分真假）</span>
-              <span><strong>会被谁看到：</strong>无玩家可在夜间看到你</span>
+            <div class="role-guide-layout">
+              <img class="role-guide-img" src="/roles/merlin.webp" alt="梅林" width="84" height="84" loading="lazy" />
+              <div class="role-guide-content">
+                <div class="role-guide-head">
+                  <strong>梅林（Merlin）</strong>
+                  <span class="pill pill-good">核心神职</span>
+                </div>
+                <p>你知道除莫德雷德之外的所有坏人身份，需要隐晦引导好人组队完成任务，同时隐藏自己避免最终被刺杀。</p>
+                <div class="role-guide-meta">
+                  <span><strong>夜间可见：</strong>刺客、莫甘娜、奥伯伦、爪牙（看不到莫德雷德）</span>
+                  <span><strong>会被谁看到：</strong>派西维尔（与莫甘娜一同作为候选出现）</span>
+                </div>
+              </div>
             </div>
           </div>
 
           <div class="role-guide-card good">
-            <div class="role-guide-head">
-              <strong>亚瑟的忠臣（Servant）</strong>
-              <span class="pill pill-good">平民</span>
+            <div class="role-guide-layout">
+              <img class="role-guide-img" src="/roles/percival.webp" alt="派西维尔" width="84" height="84" loading="lazy" />
+              <div class="role-guide-content">
+                <div class="role-guide-head">
+                  <strong>派西维尔（Percival）</strong>
+                  <span class="pill pill-good">神职</span>
+                </div>
+                <p>你能同时看到梅林和莫甘娜，但系统会按座位顺序统一标注为候选，需要通过发言辨别并保护真梅林。</p>
+                <div class="role-guide-meta">
+                  <span><strong>夜间可见：</strong>梅林与莫甘娜（不区分真假）</span>
+                  <span><strong>会被谁看到：</strong>无玩家可在夜间看到你</span>
+                </div>
+              </div>
             </div>
-            <p>无特殊夜间视野，通过观察投票记录、发言逻辑与任务结果寻找同伴，确保任务成功。</p>
-            <div class="role-guide-meta">
-              <span><strong>夜间可见：</strong>无夜间视野</span>
-              <span><strong>会被谁看到：</strong>无玩家可在夜间看到你</span>
+          </div>
+
+          <div class="role-guide-card good">
+            <div class="role-guide-layout">
+              <img class="role-guide-img" src="/roles/servant.webp" alt="亚瑟的忠臣" width="84" height="84" loading="lazy" />
+              <div class="role-guide-content">
+                <div class="role-guide-head">
+                  <strong>亚瑟的忠臣（Servant）</strong>
+                  <span class="pill pill-good">平民</span>
+                </div>
+                <p>无特殊夜间视野，通过观察投票记录、发言逻辑与任务结果寻找同伴，确保任务成功。</p>
+                <div class="role-guide-meta">
+                  <span><strong>夜间可见：</strong>无夜间视野</span>
+                  <span><strong>会被谁看到：</strong>无玩家可在夜间看到你</span>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -302,62 +317,105 @@ curl -X POST https://avalon.011203.xyz/api/rooms/ROOM1/assassinate -d '{"player"
         <h4 class="rules-section-title evil-title">坏人阵营（莫德雷德方 · 可投任务成功或失败）</h4>
         <div class="rules-grid">
           <div class="role-guide-card evil">
-            <div class="role-guide-head">
-              <strong>刺客（Assassin）</strong>
-              <span class="pill pill-evil">核心坏人</span>
-            </div>
-            <p>当好人率先完成 3 次任务时，你拥有一次刺杀机会；只要刺中真梅林，坏人阵营直接逆转获胜。</p>
-            <div class="role-guide-meta">
-              <span><strong>夜间可见：</strong>莫甘娜、莫德雷德、爪牙（看不到奥伯伦）</span>
-              <span><strong>会被谁看到：</strong>梅林、除奥伯伦外的坏人队友</span>
-            </div>
-          </div>
-
-          <div class="role-guide-card evil">
-            <div class="role-guide-head">
-              <strong>莫甘娜（Morgana）</strong>
-              <span class="pill pill-evil">特殊坏人</span>
-            </div>
-            <p>在派西维尔的视野中你会与梅林一同出现，可以伪装成真梅林误导派西维尔和好人阵营。</p>
-            <div class="role-guide-meta">
-              <span><strong>夜间可见：</strong>刺客、莫德雷德、爪牙（看不到奥伯伦）</span>
-              <span><strong>会被谁看到：</strong>梅林、派西维尔（伪装候选）、坏人队友</span>
+            <div class="role-guide-layout">
+              <img class="role-guide-img" src="/roles/assassin.webp" alt="刺客" width="84" height="84" loading="lazy" />
+              <div class="role-guide-content">
+                <div class="role-guide-head">
+                  <strong>刺客（Assassin）</strong>
+                  <span class="pill pill-evil">核心坏人</span>
+                </div>
+                <p>当好人率先完成 3 次任务时，你拥有一次刺杀机会；只要刺中真梅林，坏人阵营直接逆转获胜。</p>
+                <div class="role-guide-meta">
+                  <span><strong>夜间可见：</strong>莫甘娜、莫德雷德、爪牙（看不到奥伯伦）</span>
+                  <span><strong>会被谁看到：</strong>梅林、除奥伯伦外的坏人队友</span>
+                </div>
+              </div>
             </div>
           </div>
 
           <div class="role-guide-card evil">
-            <div class="role-guide-head">
-              <strong>莫德雷德（Mordred）</strong>
-              <span class="pill pill-evil">隐身坏人</span>
-            </div>
-            <p>梅林在夜间看不到你！你可以深度潜伏骗取梅林或好人信任，在关键任务投出失败票。</p>
-            <div class="role-guide-meta">
-              <span><strong>夜间可见：</strong>刺客、莫甘娜、爪牙（看不到奥伯伦）</span>
-              <span><strong>会被谁看到：</strong>除奥伯伦外的坏人队友（梅林不可见）</span>
-            </div>
-          </div>
-
-          <div class="role-guide-card evil">
-            <div class="role-guide-head">
-              <strong>奥伯伦（Oberon）</strong>
-              <span class="pill pill-evil">孤立坏人</span>
-            </div>
-            <p>不参与坏人互认：你看不到坏人队友，坏人队友也看不到你，但梅林仍然能看到你是坏人。</p>
-            <div class="role-guide-meta">
-              <span><strong>夜间可见：</strong>无夜间视野</span>
-              <span><strong>会被谁看到：</strong>仅梅林可见（坏人队友不可见）</span>
+            <div class="role-guide-layout">
+              <img class="role-guide-img" src="/roles/morgana.webp" alt="莫甘娜" width="84" height="84" loading="lazy" />
+              <div class="role-guide-content">
+                <div class="role-guide-head">
+                  <strong>莫甘娜（Morgana）</strong>
+                  <span class="pill pill-evil">特殊坏人</span>
+                </div>
+                <p>在派西维尔的视野中你会与梅林一同出现，可以伪装成真梅林误导派西维尔和好人阵营。</p>
+                <div class="role-guide-meta">
+                  <span><strong>夜间可见：</strong>刺客、莫德雷德、爪牙（看不到奥伯伦）</span>
+                  <span><strong>会被谁看到：</strong>梅林、派西维尔（伪装候选）、坏人队友</span>
+                </div>
+              </div>
             </div>
           </div>
 
           <div class="role-guide-card evil">
-            <div class="role-guide-head">
-              <strong>莫德雷德的爪牙（Minion）</strong>
-              <span class="pill pill-evil">普通坏人</span>
+            <div class="role-guide-layout">
+              <img class="role-guide-img" src="/roles/mordred.webp" alt="莫德雷德" width="84" height="84" loading="lazy" />
+              <div class="role-guide-content">
+                <div class="role-guide-head">
+                  <strong>莫德雷德（Mordred）</strong>
+                  <span class="pill pill-evil">隐身坏人</span>
+                </div>
+                <p>梅林在夜间看不到你！你可以深度潜伏骗取梅林或好人信任，在关键任务投出失败票。</p>
+                <div class="role-guide-meta">
+                  <span><strong>夜间可见：</strong>刺客、莫甘娜、爪牙（看不到奥伯伦）</span>
+                  <span><strong>会被谁看到：</strong>除奥伯伦外的坏人队友（梅林不可见）</span>
+                </div>
+              </div>
             </div>
-            <p>普通坏人角色，夜间与除奥伯伦外的坏人队友互认，协同破坏任务或掩护刺客找出梅林。</p>
-            <div class="role-guide-meta">
-              <span><strong>夜间可见：</strong>刺客、莫甘娜、莫德雷德及其他爪牙（看不到奥伯伦）</span>
-              <span><strong>会被谁看到：</strong>梅林、除奥伯伦外的坏人队友</span>
+          </div>
+
+          <div class="role-guide-card evil">
+            <div class="role-guide-layout">
+              <img class="role-guide-img" src="/roles/oberon.webp" alt="奥伯伦" width="84" height="84" loading="lazy" />
+              <div class="role-guide-content">
+                <div class="role-guide-head">
+                  <strong>奥伯伦（Oberon）</strong>
+                  <span class="pill pill-evil">孤立坏人</span>
+                </div>
+                <p>不参与坏人互认：你看不到坏人队友，坏人队友也看不到你，但梅林仍然能看到你是坏人。</p>
+                <div class="role-guide-meta">
+                  <span><strong>夜间可见：</strong>无夜间视野</span>
+                  <span><strong>会被谁看到：</strong>仅梅林可见（坏人队友不可见）</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="role-guide-card evil">
+            <div class="role-guide-layout">
+              <img class="role-guide-img" src="/roles/minion.webp" alt="莫德雷德的爪牙" width="84" height="84" loading="lazy" />
+              <div class="role-guide-content">
+                <div class="role-guide-head">
+                  <strong>莫德雷德的爪牙（Minion）</strong>
+                  <span class="pill pill-evil">普通坏人</span>
+                </div>
+                <p>普通坏人角色，夜间与除奥伯伦外的坏人队友互认，协同破坏任务或掩护刺客找出梅林。</p>
+                <div class="role-guide-meta">
+                  <span><strong>夜间可见：</strong>刺客、莫甘娜、莫德雷德及其他爪牙（看不到奥伯伦）</span>
+                  <span><strong>会被谁看到：</strong>梅林、除奥伯伦外的坏人队友</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <h4 class="rules-section-title neutral-title">特殊信物 · 湖中女神（可选扩展）</h4>
+        <div class="role-guide-card neutral">
+          <div class="role-guide-layout">
+            <img class="role-guide-img" src="/roles/lady.webp" alt="湖中女神" width="84" height="84" loading="lazy" />
+            <div class="role-guide-content">
+              <div class="role-guide-head">
+                <strong>湖中女神（Lady of the Lake）</strong>
+                <span class="pill pill-lady">局中查验信物</span>
+              </div>
+              <p>不是玩家隐藏身份，而是一件可传动的验人信物。开局默认由首任队长右侧（上家）玩家持有，在游戏未结束时于第 2、3、4 轮任务结束后触发。</p>
+              <div class="role-guide-meta">
+                <span><strong>作用方式：</strong>持有者可指定 1 名从未持有过湖中女神的玩家查验其真实阵营（仅得知好人/坏人，不显示具体神职），查验结果仅查验者本人可见。</span>
+                <span><strong>流转与博弈：</strong>查验后信物自动移交被查验者；曾持有过女神的玩家不可再被查验。查验者可在讨论中说真话或撒谎伪装。</span>
+              </div>
             </div>
           </div>
         </div>

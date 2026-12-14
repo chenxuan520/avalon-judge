@@ -3,6 +3,22 @@
 const STORAGE_NICKNAME_KEY = 'avalon_judge_nickname';
 const STORAGE_AUTOREFRESH_KEY = 'avalon_judge_autorefresh';
 
+const ROLE_IMAGE_MAP = {
+  merlin: '/roles/merlin.webp',
+  percival: '/roles/percival.webp',
+  servant: '/roles/servant.webp',
+  assassin: '/roles/assassin.webp',
+  morgana: '/roles/morgana.webp',
+  mordred: '/roles/mordred.webp',
+  oberon: '/roles/oberon.webp',
+  minion: '/roles/minion.webp',
+  lady: '/roles/lady.webp',
+};
+
+function getRoleImage(role) {
+  return Object.prototype.hasOwnProperty.call(ROLE_IMAGE_MAP, role) ? ROLE_IMAGE_MAP[role] : '';
+}
+
 const appState = {
   roomId: null,
   homeNickname: localStorage.getItem(STORAGE_NICKNAME_KEY) || '玩家1',
@@ -526,20 +542,32 @@ function renderIdentityCard(s) {
         .join('')}</div>`
     : '';
 
+  const portraitUrl = getRoleImage(pv.role);
   el.identityBody.innerHTML = `
     <div class="identity-reveal ${pv.alignment}">
-      <div class="identity-top">
-        <span class="role-title">${escapeHtml(pv.roleName)}</span>
-        <span class="pill ${pv.alignment === 'good' ? 'pill-good' : 'pill-evil'}">${escapeHtml(
-          pv.alignmentName
-        )}</span>
+      <div class="identity-layout">
+        ${
+          portraitUrl
+            ? `<img class="identity-portrait" src="${portraitUrl}" alt="${escapeHtml(
+                pv.roleName
+              )}" width="120" height="120" />`
+            : ''
+        }
+        <div class="identity-main">
+          <div class="identity-top">
+            <span class="role-title">${escapeHtml(pv.roleName)}</span>
+            <span class="pill ${pv.alignment === 'good' ? 'pill-good' : 'pill-evil'}">${escapeHtml(
+              pv.alignmentName
+            )}</span>
+          </div>
+          <p class="muted-text">${escapeHtml(pv.description)}</p>
+          <div style="margin-top:10px">
+            <strong style="font-size:0.86rem">夜间信息：</strong>
+            ${visionHtml}
+          </div>
+          ${ladyHtml}
+        </div>
       </div>
-      <p class="muted-text">${escapeHtml(pv.description)}</p>
-      <div style="margin-top:10px">
-        <strong style="font-size:0.86rem">夜间信息：</strong>
-        ${visionHtml}
-      </div>
-      ${ladyHtml}
     </div>
   `;
 }
@@ -739,12 +767,30 @@ function renderActionPanel(s) {
   if (s.phase === 'lady_inspect') {
     el.actionTitle.textContent = '湖中女神查验阵营';
     const isHolder = s.ladyHolder === appState.playerName;
+    const ladyImg = getRoleImage('lady');
+    const ladyBannerHtml = `
+      <div class="lady-banner">
+        ${
+          ladyImg
+            ? `<img class="lady-portrait" src="${ladyImg}" alt="湖中女神" width="76" height="76" />`
+            : ''
+        }
+        <div>
+          <p style="margin:0 0 4px">
+            ${
+              isHolder
+                ? '你持有<strong>湖中女神</strong>！请选择一名尚未持有过湖中女神的玩家查验其真实阵营。'
+                : `当前湖中女神持有者为 <strong style="color:var(--gold)">${escapeHtml(
+                    s.ladyHolder
+                  )}</strong>，正在选择查验目标...`
+            }
+          </p>
+          <p class="muted-text">查验仅告知好人/坏人阵营且只对查验者可见，随后信物自动移交被查验者。</p>
+        </div>
+      </div>
+    `;
     if (!isHolder) {
-      el.actionBody.innerHTML = `
-        <p>当前湖中女神持有者为 <strong style="color:var(--gold)">${escapeHtml(
-          s.ladyHolder
-        )}</strong>，正在选择查验目标...</p>
-      `;
+      el.actionBody.innerHTML = ladyBannerHtml;
       return;
     }
 
@@ -753,7 +799,7 @@ function renderActionPanel(s) {
     }
 
     el.actionBody.innerHTML = `
-      <p>你持有湖中女神！请选择一名尚未持有过湖中女神的玩家查验其真实阵营（查验结果仅对你可见，随后女神将移交给他）：</p>
+      ${ladyBannerHtml}
       <div class="team-picker">
         ${s.ladyEligibleTargets
           .map((name) => {
@@ -842,18 +888,30 @@ function renderActionPanel(s) {
         </thead>
         <tbody>
           ${s.players
-            .map(
-              (p) => `
+            .map((p) => {
+              const avatar = getRoleImage(p.role);
+              return `
               <tr>
                 <td>#${p.seat + 1}</td>
                 <td>${escapeHtml(p.name)}</td>
                 <td><span class="pill ${p.alignment === 'good' ? 'pill-good' : 'pill-evil'}">${escapeHtml(
                 p.alignmentName
               )}</span></td>
-                <td><strong>${escapeHtml(p.roleName)}</strong></td>
+                <td>
+                  <span class="role-cell">
+                    ${
+                      avatar
+                        ? `<img class="role-mini-avatar" src="${avatar}" alt="${escapeHtml(
+                            p.roleName
+                          )}" width="32" height="32" loading="lazy" />`
+                        : ''
+                    }
+                    <strong>${escapeHtml(p.roleName)}</strong>
+                  </span>
+                </td>
               </tr>
-            `
-            )
+            `;
+            })
             .join('')}
         </tbody>
       </table>
@@ -972,9 +1030,11 @@ function renderHistoryPanel(s) {
 }
 
 async function loadJudgeView() {
-  if (!appState.roomId) return;
+  const targetRoom = appState.roomId;
+  if (!targetRoom) return;
   try {
-    const data = await apiFetch(`/api/rooms/${encodeURIComponent(appState.roomId)}/judge`);
+    const data = await apiFetch(`/api/rooms/${encodeURIComponent(targetRoom)}/judge`);
+    if (appState.roomId !== targetRoom) return;
     const j = data.state;
     const rolesHtml = `
       <h4>全场角色底牌</h4>
@@ -983,8 +1043,9 @@ async function loadJudgeView() {
           <thead><tr><th>座位</th><th>玩家</th><th>阵营</th><th>角色</th></tr></thead>
           <tbody>
             ${j.allRoles
-              .map(
-                (r) => `
+              .map((r) => {
+                const avatar = getRoleImage(r.role);
+                return `
                 <tr>
                   <td>#${r.seat + 1}</td>
                   <td>${escapeHtml(r.name)}</td>
@@ -995,10 +1056,21 @@ async function loadJudgeView() {
                         )}</span>`
                       : '-'
                   }</td>
-                  <td>${escapeHtml(r.roleName || '未发牌')}</td>
+                  <td>
+                    <span class="role-cell">
+                      ${
+                        avatar
+                          ? `<img class="role-mini-avatar" src="${avatar}" alt="${escapeHtml(
+                              r.roleName
+                            )}" width="32" height="32" loading="lazy" />`
+                          : ''
+                      }
+                      <span>${escapeHtml(r.roleName || '未发牌')}</span>
+                    </span>
+                  </td>
                 </tr>
-              `
-              )
+              `;
+              })
               .join('')}
           </tbody>
         </table>
