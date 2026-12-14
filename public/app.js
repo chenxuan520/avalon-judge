@@ -376,10 +376,16 @@ function renderRoomsList(rooms) {
 
 async function deleteRoom(roomId, fromRoomView = false) {
   const cleanRoom = String(roomId || '').trim().toUpperCase();
-  if (!cleanRoom) return;
+  if (!cleanRoom || appState.isSubmitting) return;
   if (!window.confirm(`确定要彻底删除房间 ${cleanRoom} 吗？删除后对局数据将无法恢复。`)) {
     return;
   }
+  const deletingCurrent = fromRoomView || appState.roomId === cleanRoom;
+  if (deletingCurrent) {
+    stopPolling();
+    appState.latestStateSeq += 1;
+  }
+  appState.isSubmitting = true;
   try {
     await apiFetch(`/api/rooms/${encodeURIComponent(cleanRoom)}`, { method: 'DELETE' });
     forgetJoinedRoom(cleanRoom);
@@ -390,7 +396,18 @@ async function deleteRoom(roomId, fromRoomView = false) {
       await loadRoomsList();
     }
   } catch (err) {
+    if (deletingCurrent && (err.code === 'ROOM_NOT_FOUND' || err.status === 404)) {
+      forgetJoinedRoom(cleanRoom);
+      showToast('该房间已不存在或已被删除', 'info');
+      leaveToHome();
+      return;
+    }
     showToast(err.message, 'error');
+    if (deletingCurrent && appState.roomId === cleanRoom && !appState.pollTimer && appState.autoRefresh && !document.hidden && !appState.pollPausedIdle) {
+      scheduleNextPoll();
+    }
+  } finally {
+    appState.isSubmitting = false;
   }
 }
 
