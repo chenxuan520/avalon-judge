@@ -137,17 +137,19 @@ jobs:
           EDGEONE_PAGES_API_REGION: china
           EDGEONE_NON_INTERACTIVE: '1'
           PAGES_SOURCE: skills
+          EO_HTTP_MAX_RETRIES: "6"
         run: |
           set -o pipefail
           test -n "$EDGEONE_PAGES_API_TOKEN" || { echo "Missing EDGEONE_API_TOKEN secret" >&2; exit 1; }
           npm run build:edgeone
           edgeone validate
-          max=8
-          delays=(8 16 32 60 90 120 150)
+          max=5
+          delays=(10 20 40 60)
           for attempt in $(seq 1 "$max"); do
             echo "Deploying to EdgeOne Makers (attempt ${attempt}/${max})..."
             rm -rf .edgeone
-            if edgeone makers deploy -n avalon-judge -a chinese-mainland --json 2>&1 | sed -E "s/eo_token=[^&\"'[:space:]]+/eo_token=***REDACTED***/g"; then
+            if NODE_OPTIONS="--require ${{ github.workspace }}/scripts/eo-http-retry.cjs" \
+              edgeone makers deploy -n avalon-judge -a chinese-mainland --json 2>&1 | sed -E "s/eo_token=[^&\"'[:space:]]+/eo_token=***REDACTED***/g"; then
               exit 0
             fi
             if [ "$attempt" -ge "$max" ]; then
