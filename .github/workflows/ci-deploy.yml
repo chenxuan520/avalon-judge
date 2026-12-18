@@ -105,7 +105,7 @@ jobs:
     needs: verify
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -142,9 +142,11 @@ jobs:
           test -n "$EDGEONE_PAGES_API_TOKEN" || { echo "Missing EDGEONE_API_TOKEN secret" >&2; exit 1; }
           npm run build:edgeone
           edgeone validate
-          max=5
+          max=8
+          delays=(8 16 32 60 90 120 150)
           for attempt in $(seq 1 "$max"); do
             echo "Deploying to EdgeOne Makers (attempt ${attempt}/${max})..."
+            rm -rf .edgeone
             if edgeone makers deploy -n avalon-judge -a chinese-mainland --json 2>&1 | sed -E "s/eo_token=[^&\"'[:space:]]+/eo_token=***REDACTED***/g"; then
               exit 0
             fi
@@ -152,8 +154,10 @@ jobs:
               echo "::error::EdgeOne Makers deployment failed after ${max} attempts."
               exit 1
             fi
-            wait_sec=$((attempt * 15))
-            echo "Deploy attempt ${attempt}/${max} failed; retrying in ${wait_sec}s..." >&2
+            base_wait=${delays[$((attempt - 1))]}
+            jitter=$((RANDOM % 7))
+            wait_sec=$((base_wait + jitter))
+            echo "Deploy attempt ${attempt}/${max} failed; backing off ${wait_sec}s..." >&2
             sleep "$wait_sec"
           done
 
