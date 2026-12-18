@@ -120,7 +120,15 @@ jobs:
         run: npm ci
 
       - name: Install EdgeOne CLI
-        run: npm install -g edgeone@1.7.8
+        run: |
+          for i in 1 2 3; do
+            if npm install -g edgeone@1.7.8; then
+              exit 0
+            fi
+            echo "Install EdgeOne CLI attempt ${i}/3 failed; retrying in 10s..." >&2
+            sleep 10
+          done
+          exit 1
 
       - name: Build, validate & deploy to EdgeOne Makers
         shell: bash
@@ -134,7 +142,20 @@ jobs:
           test -n "$EDGEONE_PAGES_API_TOKEN" || { echo "Missing EDGEONE_API_TOKEN secret" >&2; exit 1; }
           npm run build:edgeone
           edgeone validate
-          edgeone makers deploy -n avalon-judge -a chinese-mainland --json 2>&1 | sed -E "s/eo_token=[^&\"'[:space:]]+/eo_token=***REDACTED***/g"
+          max=5
+          for attempt in $(seq 1 "$max"); do
+            echo "Deploying to EdgeOne Makers (attempt ${attempt}/${max})..."
+            if edgeone makers deploy -n avalon-judge -a chinese-mainland --json 2>&1 | sed -E "s/eo_token=[^&\"'[:space:]]+/eo_token=***REDACTED***/g"; then
+              exit 0
+            fi
+            if [ "$attempt" -ge "$max" ]; then
+              echo "::error::EdgeOne Makers deployment failed after ${max} attempts."
+              exit 1
+            fi
+            wait_sec=$((attempt * 15))
+            echo "Deploy attempt ${attempt}/${max} failed; retrying in ${wait_sec}s..." >&2
+            sleep "$wait_sec"
+          done
 
       - name: Run EdgeOne production smoke test
         if: github.event_name != 'workflow_dispatch' || inputs.run_smoke
